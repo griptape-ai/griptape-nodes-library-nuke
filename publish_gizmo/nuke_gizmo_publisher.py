@@ -637,7 +637,11 @@ class NukeGizmoPublisher:
         return Path(absolutize(str(choice), str(GriptapeNodes.ConfigManager().workspace_path)))
 
     def _has_start_node(self) -> bool:
-        result = GriptapeNodes.handle_request(GetTopLevelFlowRequest())
+        # GetTopLevelFlowRequest is WORKFLOW-scoped and resolves against whatever workflow is
+        # bound in the caller's context. _validate() runs before anything binds one, so this
+        # names the workflow being published explicitly rather than leaving it unbound.
+        with GriptapeNodes.ContextManager().workflow(self._workflow_name):
+            result = GriptapeNodes.handle_request(GetTopLevelFlowRequest())
         if not isinstance(result, GetTopLevelFlowResultSuccess) or result.flow_name is None:
             return False
         control_flow = GriptapeNodes.FlowManager().get_flow_by_name(result.flow_name)
