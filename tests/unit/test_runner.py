@@ -44,6 +44,48 @@ def _base_manifest(outputs: dict | None = None) -> dict:
     }
 
 
+def test_empty_manifest_fails_before_opening_script(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from nuke_runner.runner import main
+
+    manifest_path = tmp_path / "manifest.json"
+    output_path = tmp_path / "output.json"
+    manifest_path.write_text(json.dumps(_base_manifest()), encoding="utf-8")
+
+    with (
+        patch("sys.argv", ["runner.py", "--manifest", str(manifest_path), "--output-manifest", str(output_path)]),
+        patch.object(_nuke, "scriptOpen") as open_script,
+    ):
+        with pytest.raises(SystemExit) as failure:
+            main()
+
+    assert failure.value.code == 1
+    open_script.assert_not_called()
+    stderr = capsys.readouterr().err
+    assert "nuke.empty_sidecar_is_error in Library Settings" in stderr
+
+
+def test_empty_manifest_can_open_script_when_setting_is_disabled(tmp_path: Path) -> None:
+    manifest = _base_manifest()
+    manifest["empty_sidecar_is_error"] = False
+    with patch.object(_nuke, "scriptOpen") as open_script, patch.object(_nuke, "execute") as execute:
+        rendered = _run_main(manifest, tmp_path)
+
+    open_script.assert_called_once_with(manifest["script"])
+    execute.assert_not_called()
+    assert rendered == {"outputs": {}}
+
+
+def test_input_only_manifest_opens_script_with_default_setting(tmp_path: Path) -> None:
+    manifest = _base_manifest()
+    manifest["inputs"] = {"plate": {"node": "Read1", "path": "/fake/plate.png"}}
+    with patch.object(_nuke, "scriptOpen") as open_script, patch.object(_nuke, "execute") as execute:
+        rendered = _run_main(manifest, tmp_path)
+
+    open_script.assert_called_once_with(manifest["script"])
+    execute.assert_not_called()
+    assert rendered == {"outputs": {}}
+
+
 class TestExecuteTypes:
     def test_contains_video_url_artifact(self) -> None:
         from nuke_runner.runner import _EXECUTE_TYPES

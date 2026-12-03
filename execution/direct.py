@@ -138,7 +138,7 @@ class DirectSubprocessProvider:
 
     def result(self, handle: str) -> JobResult:
         process = self._processes[handle]
-        _, stderr_output = process.communicate()
+        stdout_output, stderr_output = process.communicate()
         return_code = process.returncode
         status = JobStatus.SUCCEEDED if return_code == 0 else JobStatus.FAILED
         outputs: dict[str, str] = {}
@@ -148,4 +148,11 @@ class DirectSubprocessProvider:
                 outputs = json.load(f).get("outputs", {})
         log = [line for line in (stderr_output or "").splitlines() if line]
         self._cleanup(handle)
-        return JobResult(handle=handle, status=status, return_code=return_code, outputs=outputs, log=log)
+        return JobResult(
+            handle=handle,
+            status=status,
+            return_code=return_code,
+            outputs=outputs,
+            log=log,
+            stdout=[line for line in (stdout_output or "").splitlines() if line],
+        )

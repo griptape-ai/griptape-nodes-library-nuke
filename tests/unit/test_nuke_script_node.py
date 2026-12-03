@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import shutil
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from griptape_nodes.common.sequences.models import MissingItemPolicy, Sequence
+from griptape_nodes.common.sequences.models import MissingItemPolicy, Sequence, SequenceEntry
+from griptape_nodes.exe_types.core_types import ParameterMessage
 from griptape_nodes.retained_mode.events.config_events import (
     GetConfigValueRequest,
     GetConfigValueResultFailure,
@@ -16,6 +20,12 @@ from griptape_nodes.retained_mode.events.config_events import (
 )
 from griptape_nodes.retained_mode.events.os_events import (
     DeleteFileRequest,
+    DeleteFileResultSuccess,
+    DeletionOutcome,
+    FileIOFailureReason,
+    MakeDirectoryRequest,
+    MakeDirectoryResultFailure,
+    MakeDirectoryResultSuccess,
     WriteFileRequest,
     WriteFileResultFailure,
     WriteFileResultSuccess,
@@ -23,6 +33,7 @@ from griptape_nodes.retained_mode.events.os_events import (
 from griptape_nodes.retained_mode.events.project_events import GetPathForMacroResultSuccess
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 
+from execution.provider import JobResult, JobStatus
 from nuke_nodes.nuke_script_node import (
     SequencePathAndRange,
     _coerce_knob_value,
@@ -31,6 +42,8 @@ from nuke_nodes.nuke_script_node import (
     _sequence_to_path_and_range,
     _warn_if_outside_render_range,
 )
+from script_parser.annotation import GriptapeAnnotation
+from script_parser.sidecar import write_sidecar
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -420,25 +433,23 @@ def _make_node() -> Any:
     with patch("nuke_nodes.nuke_script_node.SuccessFailureNode.__init__", return_value=None):
         from nuke_nodes.nuke_script_node import NukeScriptNode
 
-        # Create a per-call subclass so the `parameters` property (which requires
-        # root_ui_element from a fully-initialised base) can be safely stubbed.
-        _Stub = type("_NukeScriptNodeStub", (NukeScriptNode,), {"parameters": property(lambda self: [])})
-        node = _Stub.__new__(_Stub)
-        # Replicate what __init__ sets on the instance
+        parameters = {}
+        stub_type = type(
+            "_NukeScriptNodeStub", (NukeScriptNode,), {"parameters": property(lambda self: list(parameters.values()))}
+        )
+        node = stub_type.__new__(stub_type)
         node._dynamic_param_names = []
         node._dynamic_group_names = []
-        node._annotations = []
-        node._expose_knobs = []
-        node._parsed_nodes = []
+        node._annotation_warning = ParameterMessage(name="annotation_warning", variant="warning", value="", hide=True)
         node.metadata = {}
         node.parameter_output_values = MagicMock()  # type: ignore[assignment]
         node.name = "NukeScriptNode1"
         node._engine = MagicMock()
 
         # Stub framework methods used by our code
-        node.add_parameter = MagicMock()
+        node.add_parameter = MagicMock(side_effect=lambda parameter: parameters.__setitem__(parameter.name, parameter))
         node.add_node_element = MagicMock()
-        node.remove_parameter_element_by_name = MagicMock()
+        node.remove_parameter_element_by_name = MagicMock(side_effect=lambda name: parameters.pop(name, None))
         node.get_parameter_value = MagicMock(return_value=None)
         node._clear_execution_status = MagicMock()
         node._set_status_results = MagicMock()
@@ -487,8 +498,8 @@ class TestRefreshDynamicPorts:
         ann = GriptapeAnnotation(node_name="Write1", role="output", gt_name="frames", gt_type="Sequence")
 
         node = _make_node()
-        with patch("nuke_nodes.nuke_script_node.read_sidecar", return_value=([ann], [], False)):
-            node._refresh_dynamic_ports(str(nk_file))
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), [ann])
+        node._refresh_dynamic_ports(str(nk_file))
 
         created = {c.args[0].name: c.args[0] for c in node.add_parameter.call_args_list}
         assert "frames" in created
@@ -504,8 +515,8 @@ class TestRefreshDynamicPorts:
         ann = GriptapeAnnotation(node_name="Write1", role="output", gt_name="frames", gt_type="ImageSequenceArtifact")
 
         node = _make_node()
-        with patch("nuke_nodes.nuke_script_node.read_sidecar", return_value=([ann], [], False)):
-            node._refresh_dynamic_ports(str(nk_file))
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), [ann])
+        node._refresh_dynamic_ports(str(nk_file))
 
         created = {c.args[0].name: c.args[0] for c in node.add_parameter.call_args_list}
         assert "frames" in created
@@ -521,32 +532,90 @@ class TestRefreshDynamicPorts:
         ann = GriptapeAnnotation(node_name="Read1", role="input", gt_name="src", gt_type="ImageArtifact")
 
         node = _make_node()
-        with patch("nuke_nodes.nuke_script_node.read_sidecar", return_value=([ann], [], False)):
-            node._refresh_dynamic_ports(str(nk_file))
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), [ann])
+        node._refresh_dynamic_ports(str(nk_file))
 
         created = {c.args[0].name: c.args[0] for c in node.add_parameter.call_args_list}
         assert "src" in created
         assert "Sequence" in created["src"].input_types
 
 
-class TestEnsureAnnotations:
-    def test_noop_when_annotations_already_loaded(self) -> None:
+@pytest.fixture
+def script_copy(tmp_path: Path) -> Path:
+    script = tmp_path / "comp.nk"
+    shutil.copyfile(FIXTURES / "constant_write.nk", script)
+    return script
+
+
+class TestSidecarWarnings:
+    @pytest.mark.parametrize("invalid_sidecar", ["invalid-json", "invalid-knob-schema", "port-name-collision"])
+    def test_invalid_sidecar_keeps_existing_ports(self, script_copy: Path, invalid_sidecar: str) -> None:
+        sidecar = script_copy.with_suffix(".gt.json")
+        shutil.copyfile(FIXTURES / "constant_write.gt.json", sidecar)
+        node = _make_node()
+        node._refresh_dynamic_ports(str(script_copy))
+        node.remove_parameter_element_by_name.reset_mock()
+        if invalid_sidecar == "invalid-json":
+            sidecar.write_text("{", encoding="utf-8")
+        else:
+            contents = json.loads(sidecar.read_text(encoding="utf-8"))
+            if invalid_sidecar == "invalid-knob-schema":
+                contents["knob_schema"]["nodes"] = []
+            else:
+                contents["annotations"][0]["gt_name"] = "Bg_color"
+            sidecar.write_text(json.dumps(contents), encoding="utf-8")
+
+        node._refresh_dynamic_ports(str(script_copy))
+
+        node.remove_parameter_element_by_name.assert_not_called()
+        assert "constantoutput" in node._dynamic_param_names
+        assert "Open in Nuke" in node._annotation_warning.value
+
+    @pytest.mark.parametrize("sidecar_state", ["missing", "empty", "knob-only"])
+    def test_warns_when_no_inputs_or_outputs_are_annotated(self, script_copy: Path, sidecar_state: str) -> None:
+        from script_parser.annotation import ExposedKnob
+
+        if sidecar_state != "missing":
+            knobs = [ExposedKnob("Bg", "Bg.color", "Bg", "color", "Bg_color")] if sidecar_state == "knob-only" else []
+            write_sidecar(str(script_copy.with_suffix(".gt.json")), str(script_copy), [], knobs)
+        node = _make_node()
+
+        node._refresh_dynamic_ports(str(script_copy))
+
+        assert "This node has no inputs or outputs." in node._annotation_warning.value
+        assert not node._annotation_warning.hide
+
+    def test_warns_for_unreadable_sidecar(self, script_copy: Path) -> None:
+        script_copy.with_suffix(".gt.json").mkdir()
+        node = _make_node()
+
+        node._refresh_dynamic_ports(str(script_copy))
+
+        assert "Could not read" in node._annotation_warning.value
+        assert not node._annotation_warning.hide
+
+    def test_warns_after_script_changes_and_clears_when_sidecar_is_repaired(self, script_copy: Path) -> None:
         from script_parser.annotation import GriptapeAnnotation
 
+        sidecar = script_copy.with_suffix(".gt.json")
+        output = GriptapeAnnotation("ConstantOutput", "output", "result", "ImageArtifact")
+        write_sidecar(str(sidecar), str(script_copy), [output])
         node = _make_node()
-        node._annotations = [
-            GriptapeAnnotation(node_name="Read1", role="input", gt_name="src", gt_type="ImageArtifact")
-        ]
-        node.get_parameter_value = MagicMock(return_value="/some/path.nk")
-        node._ensure_annotations()
-        # get_parameter_value should not be called because we returned early
-        node.get_parameter_value.assert_not_called()
+        node.get_parameter_value.side_effect = {"script_path": str(script_copy)}.get
+        node._refresh_dynamic_ports(str(script_copy))
+        shutil.copyfile(FIXTURES / "no_annotations.nk", script_copy)
+        node.remove_parameter_element_by_name.reset_mock()
 
-    def test_noop_when_no_script_path(self) -> None:
-        node = _make_node()
-        node.get_parameter_value = MagicMock(return_value=None)
-        node._ensure_annotations()
-        assert node._annotations == []
+        state = node._load_annotations(str(script_copy))
+
+        assert state.annotations == [output]
+        assert "changed since it was annotated" in node._annotation_warning.value
+        assert not node._annotation_warning.hide
+        node.remove_parameter_element_by_name.assert_not_called()
+
+        write_sidecar(str(sidecar), str(script_copy), [output])
+        node._refresh_dynamic_ports(str(script_copy))
+        assert node._annotation_warning.hide
 
 
 class TestInitMetadataGroupPreCreation:
@@ -622,13 +691,8 @@ class TestRefreshDynamicPortsMetadata:
         node = _make_node()
         node.metadata = {}
 
-        # Sidecar file must exist for the os.path.exists guard to pass.
-        sidecar_file = tmp_path / "grade.gt.json"
-        sidecar_file.write_text("{}")
-
-        # read_sidecar returns (annotations, expose_knobs, is_stale).
-        with patch("nuke_nodes.nuke_script_node.read_sidecar", return_value=([], [ek], False)):
-            node._refresh_dynamic_ports(str(nk_file))
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), [], [ek])
+        node._refresh_dynamic_ports(str(nk_file))
 
         # Capture the Parameter passed to add_parameter for Grade1_multiply
         created_params = {call.args[0].name: call.args[0] for call in node.add_parameter.call_args_list}
@@ -658,33 +722,422 @@ class TestAfterValueSet:
         node._refresh_dynamic_ports.assert_not_called()
 
 
+def _answer_config(
+    settings: dict[str, Any],
+) -> Callable[[object], GetConfigValueResultSuccess | GetConfigValueResultFailure]:
+    def handle_request(request: object) -> GetConfigValueResultSuccess | GetConfigValueResultFailure:
+        assert isinstance(request, GetConfigValueRequest)
+        if request.category_and_key not in settings:
+            return GetConfigValueResultFailure(result_details="unset")
+        return GetConfigValueResultSuccess(value=settings[request.category_and_key], result_details="configured")
+
+    return handle_request
+
+
 class TestSettingsReads:
-    @staticmethod
-    def _answer(settings: dict[str, Any]) -> Any:
-        def handle_request(request: Any) -> Any:
-            assert isinstance(request, GetConfigValueRequest)
-            if request.category_and_key not in settings:
-                return MagicMock(spec=GetConfigValueResultFailure)
-            result = MagicMock(spec=GetConfigValueResultSuccess)
-            result.value = settings[request.category_and_key]
-            return result
-
-        return handle_request
-
     def test_settings_are_read_with_requests_not_config_manager(self) -> None:
         """A worker refuses ConfigManager while a node runs, so settings must come through a request."""
         node = _make_node()
         settings = {"nuke.executable": "/opt/nuke/Nuke16", "nuke.env": {"OCIO": "/cfg.ocio"}}
         with (
             patch.object(GriptapeNodes, "ConfigManager", side_effect=AssertionError("ConfigManager used")),
-            patch.object(GriptapeNodes, "handle_request", side_effect=self._answer(settings)),
+            patch.object(GriptapeNodes, "handle_request", side_effect=_answer_config(settings)),
         ):
-            assert node._resolve_nuke_exe() == "/opt/nuke/Nuke16"
-            assert node._build_env(None)["OCIO"] == "/cfg.ocio"
+            executable = node._resolve_nuke_exe()
+            env = node._build_env(None)
+
+        assert executable == "/opt/nuke/Nuke16"
+        assert env["OCIO"] == "/cfg.ocio"
 
     def test_unset_setting_reads_as_none(self) -> None:
-        with patch.object(GriptapeNodes, "handle_request", side_effect=self._answer({})):
-            assert _get_config_value("nuke.nuke_path") is None
+        with patch.object(GriptapeNodes, "handle_request", side_effect=_answer_config({})):
+            value = _get_config_value("nuke.nuke_path")
+
+        assert value is None
+
+
+def _deleted_file(request: DeleteFileRequest) -> DeleteFileResultSuccess:
+    assert request.path is not None
+    return DeleteFileResultSuccess(
+        result_details="deleted",
+        deleted_path=request.path,
+        was_directory=False,
+        deleted_paths=[request.path],
+        outcome=DeletionOutcome.PERMANENTLY_DELETED,
+    )
+
+
+@pytest.fixture
+def render_node(script_copy: Path) -> Any:
+    node = _make_node()
+    node.get_parameter_value.side_effect = {"script_path": str(script_copy), "nuke_executable": "nuke"}.get
+    node._write_scratch_file = MagicMock(return_value="/fake/scratch.png")
+    return node
+
+
+class TestRenderOutcomes:
+    def test_opt_out_allows_an_empty_sidecar(self, render_node: Any) -> None:
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            engine.handle_request.side_effect = _answer_config(
+                {"nuke.empty_sidecar_is_error": False, "nuke.env": {"OCIO": "/config.ocio"}}
+            )
+            provider.return_value.result.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0)
+            render_node.process()
+
+        manifest = provider.return_value.submit.call_args.args[0]
+        assert not manifest.empty_sidecar_is_error
+        assert manifest.env["OCIO"] == "/config.ocio"
+        render_node._set_status_results.assert_called_once_with(
+            was_successful=True, result_details="Script ran. No outputs were rendered."
+        )
+        assert not render_node._annotation_warning.hide
+
+    def test_input_only_script_can_run_with_strict_policy(self, render_node: Any, script_copy: Path) -> None:
+        write_sidecar(
+            str(script_copy.with_suffix(".gt.json")),
+            str(script_copy),
+            [GriptapeAnnotation("Read1", "input", "plate", "ImageArtifact")],
+        )
+        render_node._refresh_dynamic_ports(str(script_copy))
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            engine.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": True})
+            provider.return_value.result.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0)
+            render_node.process()
+
+        manifest = provider.return_value.submit.call_args.args[0]
+        assert manifest.empty_sidecar_is_error
+        assert set(manifest.inputs) == {"plate"}
+        render_node._set_status_results.assert_called_once_with(
+            was_successful=True, result_details="Script ran. No outputs were rendered."
+        )
+
+    def test_empty_sidecar_is_rejected_before_launch(self, render_node: Any) -> None:
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes"),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            render_node.process()
+
+        provider.assert_not_called()
+        status = render_node._set_status_results.call_args.kwargs
+        assert not status["was_successful"]
+        assert "Open in Nuke" in status["result_details"]
+        assert "nuke.empty_sidecar_is_error" in status["result_details"]
+        render_node._handle_failure_exception.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "contents",
+        [
+            "{",
+            "[]",
+            '{"annotations": [{"gt_role": "output"}]}',
+            '{"annotations": [{"gt_role": "output", "node": "Write1", "gt_name": "beauty", "gt_type": []}]}',
+        ],
+    )
+    def test_malformed_sidecar_fails_with_an_actionable_error(
+        self, render_node: Any, script_copy: Path, contents: str
+    ) -> None:
+        script_copy.with_suffix(".gt.json").write_text(contents, encoding="utf-8")
+
+        with patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider:
+            render_node.process()
+
+        provider.assert_not_called()
+        result = render_node._set_status_results.call_args.kwargs
+        assert result["was_successful"] is False
+        assert "comp.gt.json" in result["result_details"]
+        assert "Open in Nuke" in result["result_details"]
+
+    def test_open_in_nuke_still_launches_with_a_malformed_sidecar(self, render_node: Any, script_copy: Path) -> None:
+        script_copy.with_suffix(".gt.json").write_text("{", encoding="utf-8")
+        render_node._resolve_nuke_exe = MagicMock(return_value=str(script_copy))
+
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=script_copy.parent),
+            patch("nuke_nodes.nuke_script_node.subprocess.Popen") as launch,
+        ):
+            engine.handle_request.side_effect = _answer_config({})
+            result = render_node._open_in_nuke(MagicMock(), MagicMock())
+
+        assert result.success
+        launch.assert_called_once()
+        assert "Could not read" in render_node._annotation_warning.value
+
+    @pytest.mark.parametrize("partial", [False, True])
+    def test_reports_missing_declared_outputs(self, render_node: Any, script_copy: Path, partial: bool) -> None:
+        from execution.provider import JobResult, JobStatus
+        from script_parser.annotation import GriptapeAnnotation
+
+        annotations = [
+            GriptapeAnnotation("ConstantOutput", "output", name, "ImageArtifact") for name in ("beauty", "mask")
+        ]
+        write_sidecar(str(script_copy.with_suffix(".gt.json")), str(script_copy), annotations)
+        render_node._refresh_dynamic_ports(str(script_copy))
+        beauty = script_copy.parent / "beauty.png"
+        mask = script_copy.parent / "mask.png"
+        beauty.write_bytes(b"rendered" if partial else b"")
+        mask.write_bytes(b"")
+        unexpected = script_copy.parent / "redirected.png"
+        unexpected.write_bytes(b"rendered to an unassigned path")
+        render_node._write_scratch_file.side_effect = [beauty.as_posix(), mask.as_posix()]
+        returned = {"beauty": beauty.as_posix(), "mask": unexpected.as_posix()}
+        answer_config = _answer_config({})
+
+        def handle_request(request: object) -> object:
+            if isinstance(request, DeleteFileRequest):
+                return _deleted_file(request)
+            return answer_config(request)
+
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.ProjectFileDestination"),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+            patch("nuke_nodes.nuke_script_node._path_to_artifact", return_value="published") as publish,
+        ):
+            engine.handle_request.side_effect = handle_request
+            provider.return_value.result.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0, outputs=returned)
+            render_node.process()
+
+        result = render_node._set_status_results.call_args.kwargs
+        assert result["was_successful"] is partial
+        assert "mask" in result["result_details"]
+        if partial:
+            publish.assert_called_once_with("ImageArtifact", beauty.as_posix())
+        else:
+            publish.assert_not_called()
+            render_node._handle_failure_exception.assert_called_once()
+
+    @pytest.mark.parametrize("scenario", ["incomplete", "nuke-failed", "complete", "publication-failed"])
+    def test_sequence_publication_uses_current_run_and_preserves_other_frames(
+        self, render_node: Any, script_copy: Path, scenario: str
+    ) -> None:
+        from griptape_nodes.retained_mode.events.os_events import ScanSequencesRequest, ScanSequencesResultSuccess
+
+        write_sidecar(
+            str(script_copy.with_suffix(".gt.json")),
+            str(script_copy),
+            [GriptapeAnnotation("Write1", "output", "frames", "Sequence")],
+        )
+        render_node._refresh_dynamic_ports(str(script_copy))
+        render_node.get_parameter_value.side_effect = {
+            "script_path": str(script_copy),
+            "nuke_executable": "nuke",
+            "frame_start": 1,
+            "frame_end": 2,
+        }.get
+        destination = script_copy.parent / "final"
+        destination.mkdir()
+        for number in (1, 2, 3):
+            (destination / f"frame_{number:04}.png").write_bytes(b"old")
+        render_node._resolve_sequence_output_path = MagicMock(return_value=(destination / "frame_####.png").as_posix())
+        answer_config = _answer_config({})
+
+        def handle_request(request: object) -> object:
+            if isinstance(request, MakeDirectoryRequest):
+                Path(request.path).mkdir(parents=True, exist_ok=True)
+                return MakeDirectoryResultSuccess(result_details="created", created_path=request.path)
+            if isinstance(request, ScanSequencesRequest):
+                assert request.start_number is not None and request.end_number is not None
+                first, last = request.start_number, request.end_number
+                files = sorted(Path(request.path).parent.glob("frame_*.png"))
+                entries = [
+                    SequenceEntry(number=int(p.stem[-4:]), padded_number=p.stem[-4:], path=p.as_posix())
+                    for p in files
+                    if first <= int(p.stem[-4:]) <= last
+                ]
+                numbers = {entry.number for entry in entries}
+                sequence = Sequence(
+                    entries=entries,
+                    first=min(numbers),
+                    last=max(numbers),
+                    discovered_first=min(numbers),
+                    discovered_last=max(numbers),
+                    padding=4,
+                    pattern="frame_####.png",
+                    directory=str(files[0].parent),
+                    policy=MissingItemPolicy.SPLIT,
+                    present_numbers=numbers,
+                )
+                return ScanSequencesResultSuccess(
+                    result_details="scanned",
+                    sequences=[sequence],
+                    has_entries=True,
+                    directory_had_matching_files=True,
+                )
+            if isinstance(request, WriteFileRequest):
+                if scenario == "publication-failed":
+                    return WriteFileResultFailure(
+                        result_details="disk full", failure_reason=FileIOFailureReason.DISK_FULL
+                    )
+                path = Path(str(request.file_path))
+                assert isinstance(request.content, bytes)
+                path.write_bytes(request.content)
+                return WriteFileResultSuccess(
+                    result_details="written", final_file_path=path.as_posix(), bytes_written=len(request.content)
+                )
+            if isinstance(request, DeleteFileRequest):
+                shutil.rmtree(str(request.path))
+                return _deleted_file(request)
+            return answer_config(request)
+
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            engine.handle_request.side_effect = handle_request
+
+            def finish_run(_handle: str) -> JobResult:
+                path = provider.return_value.submit.call_args.args[0].outputs["frames"].path
+                for number in (1,) if scenario == "incomplete" else (1, 2):
+                    (Path(path).parent / f"frame_{number:04}.png").write_bytes(b"new")
+                if scenario == "nuke-failed":
+                    return JobResult("handle", JobStatus.FAILED, 1, outputs={"frames": path})
+                return JobResult("handle", JobStatus.SUCCEEDED, 0, outputs={"frames": path})
+
+            provider.return_value.result.side_effect = finish_run
+            render_node.process()
+
+        staging_dir = Path(provider.return_value.submit.call_args.args[0].outputs["frames"].path).parent
+        assert staging_dir != destination
+        assert not staging_dir.exists()
+        expected = b"new" if scenario == "complete" else b"old"
+        assert (destination / "frame_0001.png").read_bytes() == expected
+        assert (destination / "frame_0002.png").read_bytes() == expected
+        assert (destination / "frame_0003.png").read_bytes() == b"old"
+        if scenario == "complete":
+            rendered = render_node.parameter_output_values.__setitem__.call_args.args[1]
+            assert rendered.present_numbers == {1, 2}
+            assert {Path(entry.path).parent for entry in rendered.entries} == {destination}
+            render_node._handle_failure_exception.assert_not_called()
+        else:
+            render_node.parameter_output_values.__setitem__.assert_not_called()
+            render_node._handle_failure_exception.assert_called_once()
+            if scenario == "publication-failed":
+                assert "disk full" in render_node._set_status_results.call_args.kwargs["result_details"]
+
+    def test_verbose_runner_logs_are_bounded_and_keep_early_errors(
+        self, render_node: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        result = JobResult(
+            "handle",
+            JobStatus.FAILED,
+            1,
+            log=["ERROR: early diagnostic", *[f"WARNING: warning {i}" for i in range(300)]],
+            stdout=[f"progress {i}" for i in range(300)],
+        )
+
+        with caplog.at_level(logging.INFO, logger="griptape_nodes.nuke"):
+            render_node._forward_runner_logs(result)
+
+        assert len(caplog.records) <= 100
+        assert "ERROR: early diagnostic" in caplog.text
+        assert "Omitted" in caplog.text
+
+    @pytest.mark.parametrize("return_code", [0, 1])
+    def test_forwards_both_streams_on_either_exit(
+        self, render_node: Any, return_code: int, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from execution.provider import JobResult, JobStatus
+
+        status = JobStatus.FAILED if return_code else JobStatus.SUCCEEDED
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+            caplog.at_level(logging.INFO, logger="griptape_nodes"),
+        ):
+            engine.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": False})
+            provider.return_value.result.return_value = JobResult(
+                "handle", status, return_code, log=["WARNING: runner diagnostic"], stdout=["script callback"]
+            )
+            render_node.process()
+
+        assert "script callback" in caplog.text
+        assert "runner diagnostic" in caplog.text
+        assert "script callback" not in render_node._set_status_results.call_args.kwargs["result_details"]
+
+
+class TestRenderPreflight:
+    @pytest.mark.parametrize("edit", ["rename", "change-role", "change-type", "remove"])
+    def test_changed_sidecar_requires_refresh_before_launch(
+        self, render_node: Any, script_copy: Path, edit: str
+    ) -> None:
+        sidecar = script_copy.with_suffix(".gt.json")
+        write_sidecar(
+            str(sidecar), str(script_copy), [GriptapeAnnotation("Write1", "output", "beauty", "ImageArtifact")]
+        )
+        render_node._refresh_dynamic_ports(str(script_copy))
+        updated = {
+            "rename": [GriptapeAnnotation("Write1", "output", "renamed", "ImageArtifact")],
+            "change-role": [GriptapeAnnotation("Write1", "input", "beauty", "ImageArtifact")],
+            "change-type": [GriptapeAnnotation("Write1", "output", "beauty", "Sequence")],
+            "remove": [],
+        }
+        write_sidecar(str(sidecar), str(script_copy), updated[edit])
+
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes"),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            render_node.process()
+
+        provider.assert_not_called()
+        render_node._write_scratch_file.assert_not_called()
+        render_node._handle_failure_exception.assert_called_once()
+        assert "Refresh UI" in render_node._set_status_results.call_args.kwargs["result_details"]
+
+    @pytest.mark.parametrize("failure_connected", [True, False])
+    def test_directory_failure_routes_to_failed_and_cleans_up(
+        self, render_node: Any, script_copy: Path, failure_connected: bool
+    ) -> None:
+        render_node._handle_failure_exception = type(render_node)._handle_failure_exception.__get__(render_node)
+        render_node.failure_output = MagicMock()
+        render_node._has_outgoing_connections = MagicMock(return_value=failure_connected)
+        write_sidecar(
+            str(script_copy.with_suffix(".gt.json")),
+            str(script_copy),
+            [
+                GriptapeAnnotation("Write1", "output", "image", "ImageArtifact"),
+                GriptapeAnnotation("Write2", "output", "frames", "Sequence"),
+            ],
+        )
+        render_node._refresh_dynamic_ports(str(script_copy))
+        render_node._resolve_sequence_output_path = MagicMock(
+            return_value=(script_copy.parent / "frames" / "frame_####.png").as_posix()
+        )
+        answer_config = _answer_config({})
+
+        def handle_request(request: object) -> object:
+            if isinstance(request, MakeDirectoryRequest):
+                return MakeDirectoryResultFailure(
+                    failure_reason=FileIOFailureReason.PERMISSION_DENIED, result_details="permission denied"
+                )
+            if isinstance(request, DeleteFileRequest):
+                return _deleted_file(request)
+            return answer_config(request)
+
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.ProjectFileDestination"),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            engine.handle_request.side_effect = handle_request
+            if failure_connected:
+                render_node.process()
+            else:
+                with pytest.raises(RuntimeError, match="permission denied"):
+                    render_node.process()
+
+        provider.assert_not_called()
+        render_node._has_outgoing_connections.assert_called_once_with(render_node.failure_output)
+        assert "permission denied" in render_node._set_status_results.call_args.kwargs["result_details"]
+        assert any(isinstance(call.args[0], DeleteFileRequest) for call in engine.handle_request.call_args_list)
 
 
 class TestProcess:
@@ -742,10 +1195,7 @@ class TestProcess:
         nk_file.write_text("")
 
         node = _make_node()
-        node._annotations = [
-            GriptapeAnnotation(node_name="Write1", role="output", gt_name="result", gt_type="ImageArtifact")
-        ]
-        node._expose_knobs = []
+        annotations = [GriptapeAnnotation(node_name="Write1", role="output", gt_name="result", gt_type="ImageArtifact")]
 
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
@@ -756,8 +1206,10 @@ class TestProcess:
             }.get(name)
         )
 
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
+        node._refresh_dynamic_ports(str(nk_file))
         out_file = tmp_path / "out.png"
-        out_file.write_bytes(b"")
+        out_file.write_bytes(b"rendered")
         fake_result = JobResult(
             handle="handle-123",
             status=JobStatus.SUCCEEDED,
@@ -777,8 +1229,18 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.ProjectFileDestination", mock_dest_cls),
         ):
             write_result = MagicMock(spec=WriteFileResultSuccess)
-            write_result.final_file_path = "/fake/temp/placeholder.png"
-            MockGT.handle_request.return_value = write_result
+            write_result.final_file_path = out_file.as_posix()
+
+            answer_config = _answer_config({})
+
+            def handle_request(request: object) -> object:
+                if isinstance(request, DeleteFileRequest):
+                    return _deleted_file(request)
+                if isinstance(request, WriteFileRequest):
+                    return write_result
+                return answer_config(request)
+
+            MockGT.handle_request.side_effect = handle_request
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-123"
             instance.result.return_value = fake_result
@@ -788,15 +1250,15 @@ class TestProcess:
         node._set_status_results.assert_called_once_with(was_successful=True, result_details="Render complete.")
         node._handle_failure_exception.assert_not_called()
 
-    def test_routes_to_failure_on_nonzero_return_code(self, tmp_path: Path) -> None:
+    def test_nonzero_return_code_keeps_diagnostic_at_warning_level(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
         from execution.provider import JobResult, JobStatus
 
         nk_file = tmp_path / "test.nk"
         nk_file.write_text("")
 
         node = _make_node()
-        node._annotations = []
-        node._expose_knobs = []
 
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
@@ -818,8 +1280,9 @@ class TestProcess:
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
+            caplog.at_level(logging.WARNING, logger="griptape_nodes.nuke"),
         ):
-            MockGT.handle_request.return_value = MagicMock(spec=WriteFileResultSuccess)
+            MockGT.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": False})
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-456"
             instance.result.return_value = fake_result
@@ -829,82 +1292,9 @@ class TestProcess:
         call_kwargs = node._set_status_results.call_args.kwargs
         assert call_kwargs["was_successful"] is False
         assert "1" in call_kwargs["result_details"]
+        assert "Error: missing licence" not in caplog.text
+        assert "Error: missing licence" in call_kwargs["result_details"]
         node._handle_failure_exception.assert_called_once()
-
-    def test_sequence_output_produces_sequence_object(self, tmp_path: Path) -> None:
-        try:
-            from griptape_nodes.common.sequences import MissingItemPolicy  # type: ignore  # noqa: PLC0415, I001
-            from griptape_nodes.common.sequences import Sequence as GtSequence  # type: ignore  # noqa: PLC0415, I001
-            from griptape_nodes.retained_mode.events.os_events import ScanSequencesResultSuccess  # type: ignore  # noqa: PLC0415, I001
-        except (ImportError, AttributeError):
-            pytest.skip("Sequence API not available in this engine version")
-
-        from execution.provider import JobResult, JobStatus
-        from script_parser.annotation import GriptapeAnnotation
-
-        nk_file = tmp_path / "test.nk"
-        nk_file.write_text("")
-
-        node = _make_node()
-        node._annotations = [
-            GriptapeAnnotation(node_name="Write1", role="output", gt_name="frames", gt_type="Sequence")
-        ]
-        node._expose_knobs = []
-
-        node.get_parameter_value = MagicMock(
-            side_effect=lambda name: {
-                "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
-                "frame_start": 1001,
-                "frame_end": 1002,
-            }.get(name)
-        )
-
-        seq_path = (tmp_path / "NukeScriptNode1" / "frames_v001" / "frame_####.png").as_posix()
-        node._resolve_sequence_output_path = MagicMock(return_value=seq_path)
-
-        fake_result = JobResult(
-            handle="handle-seq",
-            status=JobStatus.SUCCEEDED,
-            return_code=0,
-            log=[],
-            outputs={"frames": seq_path},
-        )
-
-        fake_sequence = GtSequence(
-            entries=[],
-            first=1001,
-            last=1002,
-            discovered_first=1001,
-            discovered_last=1002,
-            padding=4,
-            pattern="frame_####.png",
-            directory=str(tmp_path),
-            policy=MissingItemPolicy.SPLIT,
-            present_numbers={1001, 1002},
-        )
-        scan_success = MagicMock(spec=ScanSequencesResultSuccess)
-        scan_success.sequences = [fake_sequence]
-
-        with (
-            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
-            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
-        ):
-            MockGT.handle_request.return_value = scan_success
-            instance = MockProvider.return_value
-            instance.submit.return_value = "handle-seq"
-            instance.result.return_value = fake_result
-
-            node.process()
-
-        from griptape_nodes.retained_mode.events.os_events import MakeDirectoryRequest
-
-        mkdir_calls = [c for c in MockGT.handle_request.call_args_list if isinstance(c.args[0], MakeDirectoryRequest)]
-        assert len(mkdir_calls) == 1
-
-        output_val = node.parameter_output_values.__setitem__.call_args[0][1]
-        assert isinstance(output_val, GtSequence)
-        assert output_val.pattern == "frame_####.png"
 
     def test_applies_zero_float_knob_override(self, tmp_path: Path) -> None:
         from execution.provider import JobResult, JobStatus
@@ -914,7 +1304,6 @@ class TestProcess:
         nk_file.write_text("")
 
         node = _make_node()
-        node._annotations = []
         ek = ExposedKnob(
             source_node="Grade1",
             knob_ref="Grade1.multiply",
@@ -923,7 +1312,8 @@ class TestProcess:
             param_name="Grade1_multiply",
             knob_type="AColor_Knob",
         )
-        node._expose_knobs = [ek]
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), [], [ek])
+        node._refresh_dynamic_ports(str(nk_file))
 
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
@@ -947,7 +1337,7 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
         ):
-            MockGT.handle_request.return_value = MagicMock(spec=WriteFileResultSuccess)
+            MockGT.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": False})
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-789"
             instance.result.return_value = fake_result
@@ -967,11 +1357,10 @@ class TestProcess:
         nk_file.write_text("")
 
         node = _make_node()
-        node._annotations = [
+        annotations = [
             GriptapeAnnotation(node_name="Write1", role="output", gt_name="out1", gt_type="ImageArtifact"),
             GriptapeAnnotation(node_name="Write2", role="output", gt_name="out2", gt_type="ImageArtifact"),
         ]
-        node._expose_knobs = []
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
@@ -981,6 +1370,8 @@ class TestProcess:
             }.get(name)
         )
 
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
+        node._refresh_dynamic_ports(str(nk_file))
         resolve_path_1 = "/fake/temp/out1_resolve.png"
         canonical_path_1 = "/fake/temp/out1_canonical.png"
         dest1, dest2 = MagicMock(), MagicMock()
@@ -994,12 +1385,15 @@ class TestProcess:
         write_failure = MagicMock(spec=WriteFileResultFailure)
 
         call_count = {"n": 0}
+        answer_config = _answer_config({})
 
         def handle_request_side_effect(request: object) -> object:
             if isinstance(request, WriteFileRequest):
                 call_count["n"] += 1
                 return write_success if call_count["n"] == 1 else write_failure
-            return MagicMock(spec=WriteFileResultSuccess)
+            if isinstance(request, DeleteFileRequest):
+                return _deleted_file(request)
+            return answer_config(request)
 
         with (
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
@@ -1050,6 +1444,15 @@ class TestResolveNodeOutputPath:
 
 
 class TestSaveBakedCopy:
+    def test_unreadable_sidecar_blocks_bake_with_repair_instructions(self, render_node: Any, script_copy: Path) -> None:
+        script_copy.with_suffix(".gt.json").write_text("{", encoding="utf-8")
+        with patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider:
+            result = render_node._save_baked_copy(MagicMock(), MagicMock())
+
+        provider.assert_not_called()
+        assert not result.success
+        assert "Open in Nuke" in result.details
+
     def test_sequence_input_carries_its_range_into_the_bake_manifest(self, tmp_path: Path) -> None:
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import GriptapeAnnotation
@@ -1058,11 +1461,7 @@ class TestSaveBakedCopy:
         nk_file.write_text("")
 
         node = _make_node()
-        node._ensure_annotations = MagicMock()
-        node._annotations = [
-            GriptapeAnnotation(node_name="ReadPlate", role="input", gt_name="plate", gt_type="Sequence")
-        ]
-        node._expose_knobs = []
+        annotations = [GriptapeAnnotation(node_name="ReadPlate", role="input", gt_name="plate", gt_type="Sequence")]
         sequence = _make_sequence("bg.####.exr", 4, first=1001, last=1048, directory="/plates")
 
         node.get_parameter_value = MagicMock(
@@ -1074,6 +1473,8 @@ class TestSaveBakedCopy:
             }.get(name)
         )
 
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
+        node._refresh_dynamic_ports(str(nk_file))
         fake_result = JobResult(handle="handle-bake", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
 
         with (
@@ -1100,11 +1501,7 @@ class TestSaveBakedCopy:
         nk_file.write_text("")
 
         node = _make_node()
-        node._ensure_annotations = MagicMock()
-        node._annotations = [
-            GriptapeAnnotation(node_name="WriteOut", role="output", gt_name="frames", gt_type="Sequence")
-        ]
-        node._expose_knobs = []
+        annotations = [GriptapeAnnotation(node_name="WriteOut", role="output", gt_name="frames", gt_type="Sequence")]
         node._resolve_sequence_output_path = MagicMock(return_value="/out/nuke/frames/frame_####.png")
 
         node.get_parameter_value = MagicMock(
@@ -1115,6 +1512,8 @@ class TestSaveBakedCopy:
             }.get(name)
         )
 
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
+        node._refresh_dynamic_ports(str(nk_file))
         fake_result = JobResult(handle="h", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
 
         with (
@@ -1141,11 +1540,9 @@ class TestSaveBakedCopy:
         nk_file.write_text("")
 
         node = _make_node()
-        node._ensure_annotations = MagicMock()
-        node._annotations = [
+        annotations = [
             GriptapeAnnotation(node_name="WriteOut", role="output", gt_name="beauty", gt_type="ImageArtifact")
         ]
-        node._expose_knobs = []
 
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
@@ -1155,6 +1552,8 @@ class TestSaveBakedCopy:
             }.get(name)
         )
 
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
+        node._refresh_dynamic_ports(str(nk_file))
         fake_result = JobResult(handle="h", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
         mock_dest_cls = _mock_artifact_to_path_dest("/out/beauty.png")
 
@@ -1183,11 +1582,9 @@ class TestSaveBakedCopy:
         nk_file.write_text("")
 
         node = _make_node()
-        node._ensure_annotations = MagicMock()
-        node._annotations = [
+        annotations = [
             GriptapeAnnotation(node_name="WriteOut", role="output", gt_name="beauty", gt_type="ImageArtifact")
         ]
-        node._expose_knobs = []
         node._write_scratch_file = MagicMock()
 
         node.get_parameter_value = MagicMock(
@@ -1198,6 +1595,8 @@ class TestSaveBakedCopy:
             }.get(name)
         )
 
+        write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
+        node._refresh_dynamic_ports(str(nk_file))
         fake_result = JobResult(handle="h", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
         mock_dest_cls = _mock_artifact_to_path_dest("/out/beauty.png")
 
