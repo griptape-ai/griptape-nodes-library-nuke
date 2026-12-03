@@ -23,6 +23,7 @@ from griptape_nodes.exe_types.param_types.parameter_string import ParameterStrin
 from griptape_nodes.exe_types.variable_resolver import VariableResolver
 from griptape_nodes.files.file import File
 from griptape_nodes.files.project_file import ProjectFileDestination
+from griptape_nodes.retained_mode.events.config_events import GetConfigValueRequest, GetConfigValueResultSuccess
 from griptape_nodes.retained_mode.events.os_events import (
     DeleteFileRequest,
     MakeDirectoryRequest,
@@ -74,6 +75,14 @@ class SequencePathAndRange(NamedTuple):
     path: str
     first: int
     last: int
+
+
+def _get_config_value(category_and_key: str) -> Any:
+    """Return an engine setting, or None when it is unset."""
+    result = GriptapeNodes.handle_request(GetConfigValueRequest(category_and_key=category_and_key))
+    if isinstance(result, GetConfigValueResultSuccess):
+        return result.value
+    return None
 
 
 def _resolve_macro_dir(directory: str) -> str:
@@ -295,7 +304,7 @@ class NukeScriptNode(SuccessFailureNode):
         self.add_parameter(script_path_param)
 
         try:
-            installation_choices = [i.display_name for i in merged_installations(GriptapeNodes.ConfigManager())]
+            installation_choices = [i.display_name for i in merged_installations(_get_config_value)]
         except Exception:
             installation_choices = []
         if not installation_choices:
@@ -420,12 +429,12 @@ class NukeScriptNode(SuccessFailureNode):
         if not nuke_exe or not os.path.exists(nuke_exe):
             return NodeMessageResult(success=False, details=f"Nuke executable not found: {nuke_exe!r}")
 
-        nuke_path_dirs: list[str] = list(GriptapeNodes.ConfigManager().get_config_value("nuke.nuke_path") or [])
+        nuke_path_dirs: list[str] = list(_get_config_value("nuke.nuke_path") or [])
         installation = self._resolve_installation()
         nuke_major = (
             installation.annotator_nuke_version
             if installation is not None
-            else int(GriptapeNodes.ConfigManager().get_config_value("nuke.annotator_nuke_version") or 16)
+            else int(_get_config_value("nuke.annotator_nuke_version") or 16)
         )
         env: dict[str, str] = _sanitize_nuke_launch_env(os.environ, self._build_env(installation))
 
@@ -486,7 +495,7 @@ class NukeScriptNode(SuccessFailureNode):
         return NodeMessageResult(success=True, details="UI refreshed.", altered_workflow_state=True)
 
     def _refresh_installation_choices(self) -> None:
-        choices = [i.display_name for i in merged_installations(GriptapeNodes.ConfigManager())]
+        choices = [i.display_name for i in merged_installations(_get_config_value)]
         if not choices:
             choices = ["(none configured)"]
         from griptape_nodes.exe_types.core_types import Trait
@@ -798,7 +807,7 @@ class NukeScriptNode(SuccessFailureNode):
 
     def _build_env(self, installation: NukeInstallation | None) -> dict[str, str]:
         """Merge global env settings, installation overrides, and foundry_LICENSE from os.environ."""
-        global_env: dict[str, str] = GriptapeNodes.ConfigManager().get_config_value("nuke.env") or {}
+        global_env: dict[str, str] = _get_config_value("nuke.env") or {}
         install_env: dict[str, str] = installation.env_overrides if installation else {}
         env = {**global_env, **install_env}
         if fl := os.environ.get("foundry_LICENSE"):
@@ -808,7 +817,7 @@ class NukeScriptNode(SuccessFailureNode):
     def _resolve_installation(self) -> NukeInstallation | None:
         selected = str(self.get_parameter_value("nuke_installation") or "")
         if selected and selected != "(none configured)":
-            return find_installation(selected, GriptapeNodes.ConfigManager())
+            return find_installation(selected, _get_config_value)
         return None
 
     def _resolve_nuke_exe(self) -> str:
@@ -818,7 +827,7 @@ class NukeScriptNode(SuccessFailureNode):
         inst = self._resolve_installation()
         if inst:
             return inst.executable_path
-        return GriptapeNodes.ConfigManager().get_config_value("nuke.executable") or ""
+        return _get_config_value("nuke.executable") or ""
 
     # ------------------------------------------------------------------
     # Validation and execution
@@ -898,7 +907,7 @@ class NukeScriptNode(SuccessFailureNode):
                 success=False, details="Nuke executable not configured.", altered_workflow_state=False
             )
 
-        nuke_path_dirs: list[str] = GriptapeNodes.ConfigManager().get_config_value("nuke.nuke_path") or []
+        nuke_path_dirs: list[str] = _get_config_value("nuke.nuke_path") or []
         env = self._build_env(installation)
         if nuke_path_dirs:
             env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
@@ -1005,7 +1014,7 @@ class NukeScriptNode(SuccessFailureNode):
         frame_start = int(self.get_parameter_value("frame_start") or 1001)
         frame_end = int(self.get_parameter_value("frame_end") or 1001)
 
-        nuke_path_dirs: list[str] = GriptapeNodes.ConfigManager().get_config_value("nuke.nuke_path") or []
+        nuke_path_dirs: list[str] = _get_config_value("nuke.nuke_path") or []
         env = self._build_env(installation)
         if nuke_path_dirs:
             env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
