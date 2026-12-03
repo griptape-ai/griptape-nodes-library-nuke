@@ -62,6 +62,10 @@ _BAKE_RUNNER_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "
 _SEQUENCE_OUTPUT_FRAME_PATTERN = "frame_####.png"
 _NODE_OUTPUT_SITUATION = "save_node_output"
 
+_NUKE_PATH_SETTING = "nuke.nuke_path"
+_ANNOTATOR_NUKE_VERSION_SETTING = "nuke.annotator_nuke_version"
+_ENV_SETTING = "nuke.env"
+
 _TEMP_SUFFIX: dict[str, str] = {
     "ThreeDUrlArtifact": ".obj",
     "GLTFUrlArtifact": ".glb",
@@ -429,12 +433,12 @@ class NukeScriptNode(SuccessFailureNode):
         if not nuke_exe or not os.path.exists(nuke_exe):
             return NodeMessageResult(success=False, details=f"Nuke executable not found: {nuke_exe!r}")
 
-        nuke_path_dirs: list[str] = list(_get_config_value("nuke.nuke_path") or [])
+        nuke_path_dirs: list[str] = list(_get_config_value(_NUKE_PATH_SETTING) or [])
         installation = self._resolve_installation()
         nuke_major = (
             installation.annotator_nuke_version
             if installation is not None
-            else int(_get_config_value("nuke.annotator_nuke_version") or 16)
+            else int(_get_config_value(_ANNOTATOR_NUKE_VERSION_SETTING) or 16)
         )
         env: dict[str, str] = _sanitize_nuke_launch_env(os.environ, self._build_env(installation))
 
@@ -807,7 +811,7 @@ class NukeScriptNode(SuccessFailureNode):
 
     def _build_env(self, installation: NukeInstallation | None) -> dict[str, str]:
         """Merge global env settings, installation overrides, and foundry_LICENSE from os.environ."""
-        global_env: dict[str, str] = _get_config_value("nuke.env") or {}
+        global_env: dict[str, str] = _get_config_value(_ENV_SETTING) or {}
         install_env: dict[str, str] = installation.env_overrides if installation else {}
         env = {**global_env, **install_env}
         if fl := os.environ.get("foundry_LICENSE"):
@@ -907,7 +911,7 @@ class NukeScriptNode(SuccessFailureNode):
                 success=False, details="Nuke executable not configured.", altered_workflow_state=False
             )
 
-        nuke_path_dirs: list[str] = _get_config_value("nuke.nuke_path") or []
+        nuke_path_dirs: list[str] = _get_config_value(_NUKE_PATH_SETTING) or []
         env = self._build_env(installation)
         if nuke_path_dirs:
             env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
@@ -1014,7 +1018,7 @@ class NukeScriptNode(SuccessFailureNode):
         frame_start = int(self.get_parameter_value("frame_start") or 1001)
         frame_end = int(self.get_parameter_value("frame_end") or 1001)
 
-        nuke_path_dirs: list[str] = _get_config_value("nuke.nuke_path") or []
+        nuke_path_dirs: list[str] = _get_config_value(_NUKE_PATH_SETTING) or []
         env = self._build_env(installation)
         if nuke_path_dirs:
             env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
