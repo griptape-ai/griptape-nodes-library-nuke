@@ -9,6 +9,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from griptape_nodes.common.sequences.models import MissingItemPolicy, Sequence
+from griptape_nodes.retained_mode.events.config_events import (
+    GetConfigValueRequest,
+    GetConfigValueResultFailure,
+    GetConfigValueResultSuccess,
+)
 from griptape_nodes.retained_mode.events.os_events import (
     DeleteFileRequest,
     WriteFileRequest,
@@ -21,6 +26,7 @@ from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 from nuke_nodes.nuke_script_node import (
     SequencePathAndRange,
     _coerce_knob_value,
+    _get_config_value,
     _path_to_artifact,
     _sequence_to_path_and_range,
     _warn_if_outside_render_range,
@@ -652,6 +658,35 @@ class TestAfterValueSet:
         node._refresh_dynamic_ports.assert_not_called()
 
 
+class TestSettingsReads:
+    @staticmethod
+    def _answer(settings: dict[str, Any]) -> Any:
+        def handle_request(request: Any) -> Any:
+            assert isinstance(request, GetConfigValueRequest)
+            if request.category_and_key not in settings:
+                return MagicMock(spec=GetConfigValueResultFailure)
+            result = MagicMock(spec=GetConfigValueResultSuccess)
+            result.value = settings[request.category_and_key]
+            return result
+
+        return handle_request
+
+    def test_settings_are_read_with_requests_not_config_manager(self) -> None:
+        """A worker refuses ConfigManager while a node runs, so settings must come through a request."""
+        node = _make_node()
+        settings = {"nuke.executable": "/opt/nuke/Nuke16", "nuke.env": {"OCIO": "/cfg.ocio"}}
+        with (
+            patch.object(GriptapeNodes, "ConfigManager", side_effect=AssertionError("ConfigManager used")),
+            patch.object(GriptapeNodes, "handle_request", side_effect=self._answer(settings)),
+        ):
+            assert node._resolve_nuke_exe() == "/opt/nuke/Nuke16"
+            assert node._build_env(None)["OCIO"] == "/cfg.ocio"
+
+    def test_unset_setting_reads_as_none(self) -> None:
+        with patch.object(GriptapeNodes, "handle_request", side_effect=self._answer({})):
+            assert _get_config_value("nuke.nuke_path") is None
+
+
 class TestProcess:
     def test_sets_success_status_on_zero_return_code(self, tmp_path: Path) -> None:
         from execution.provider import JobResult, JobStatus
@@ -695,7 +730,6 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.File", return_value=mock_file),
             patch("nuke_nodes.nuke_script_node.ProjectFileDestination", mock_dest_cls),
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             write_result = MagicMock(spec=WriteFileResultSuccess)
             write_result.final_file_path = "/fake/temp/placeholder.png"
             MockGT.handle_request.return_value = write_result
@@ -739,7 +773,6 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             MockGT.handle_request.return_value = MagicMock(spec=WriteFileResultSuccess)
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-456"
@@ -811,7 +844,6 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             MockGT.handle_request.return_value = scan_success
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-seq"
@@ -869,7 +901,6 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             MockGT.handle_request.return_value = MagicMock(spec=WriteFileResultSuccess)
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-789"
@@ -929,7 +960,6 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.ProjectFileDestination", mock_dest_cls),
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider"),
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             MockGT.handle_request.side_effect = handle_request_side_effect
 
             with pytest.raises(RuntimeError):
@@ -1002,9 +1032,8 @@ class TestSaveBakedCopy:
 
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
-            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes"),
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-bake"
             instance.result.return_value = fake_result
@@ -1044,9 +1073,8 @@ class TestSaveBakedCopy:
 
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
-            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes"),
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             instance = MockProvider.return_value
             instance.submit.return_value = "h"
             instance.result.return_value = fake_result
@@ -1087,9 +1115,8 @@ class TestSaveBakedCopy:
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.ProjectFileDestination", mock_dest_cls),
-            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes"),
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             instance = MockProvider.return_value
             instance.submit.return_value = "h"
             instance.result.return_value = fake_result
@@ -1131,9 +1158,8 @@ class TestSaveBakedCopy:
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.ProjectFileDestination", mock_dest_cls),
-            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes"),
         ):
-            MockGT.ConfigManager.return_value.get_config_value.return_value = None
             instance = MockProvider.return_value
             instance.submit.return_value = "h"
             instance.result.return_value = fake_result

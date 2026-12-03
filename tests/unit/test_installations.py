@@ -96,7 +96,7 @@ def test_merged_installations_deduplicates_by_path():
     cfg_mock.get_config_value.return_value = {"My Nuke 16": configured[0].to_dict()}
 
     with patch("execution.installations.auto_discover_installations", return_value=discovered):
-        result = merged_installations(cfg_mock)
+        result = merged_installations(cfg_mock.get_config_value)
 
     assert len(result) == 1
     assert result[0].display_name == "My Nuke 16"
@@ -106,7 +106,7 @@ def test_find_installation_returns_none_on_miss():
     cfg_mock = MagicMock()
     cfg_mock.get_config_value.return_value = {}
     with patch("execution.installations.auto_discover_installations", return_value=[]):
-        assert find_installation("does-not-exist", cfg_mock) is None
+        assert find_installation("does-not-exist", cfg_mock.get_config_value) is None
 
 
 def test_auto_discover_installations_wraps_discovery():

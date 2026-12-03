@@ -5,8 +5,11 @@ import enum
 import os
 import re
 import shlex
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+_INSTALLATIONS_SETTING = "nuke.installations"
 
 
 def _parse_nuke_major(name: str) -> int:
@@ -85,14 +88,14 @@ def build_launch_command(
     raise NotImplementedError(f"Unknown launch mode: {installation.launch_mode}")
 
 
-def list_configured_installations(config_manager: Any) -> list[NukeInstallation]:
+def list_configured_installations(get_config_value: Callable[[str], Any]) -> list[NukeInstallation]:
     """Read nuke.installations from engine settings.
 
     Accepts either a list of dicts (each with a display_name key) or a dict keyed
     by display name. The list form is what the engine persists in the user config;
     the dict form is the library default that avoids the engine's set()-based list merge.
     """
-    raw = config_manager.get_config_value("nuke.installations") or {}
+    raw = get_config_value(_INSTALLATIONS_SETTING) or {}
     if isinstance(raw, list):
         return [NukeInstallation.from_dict(d) for d in raw]
     return [NukeInstallation.from_dict({"display_name": name, **data}) for name, data in raw.items()]
@@ -112,9 +115,9 @@ def auto_discover_installations() -> list[NukeInstallation]:
     return installations
 
 
-def merged_installations(config_manager: Any) -> list[NukeInstallation]:
+def merged_installations(get_config_value: Callable[[str], Any]) -> list[NukeInstallation]:
     """Return configured installations first, then auto-discovered ones not already listed."""
-    configured = list_configured_installations(config_manager)
+    configured = list_configured_installations(get_config_value)
     configured_paths = {os.path.realpath(inst.executable_path) for inst in configured}
     discovered = [
         d for d in auto_discover_installations() if os.path.realpath(d.executable_path) not in configured_paths
@@ -122,9 +125,9 @@ def merged_installations(config_manager: Any) -> list[NukeInstallation]:
     return [*configured, *discovered]
 
 
-def find_installation(display_name: str, config_manager: Any) -> NukeInstallation | None:
+def find_installation(display_name: str, get_config_value: Callable[[str], Any]) -> NukeInstallation | None:
     """Find an installation by display name from the merged list."""
-    for inst in merged_installations(config_manager):
+    for inst in merged_installations(get_config_value):
         if inst.display_name == display_name:
             return inst
     return None
