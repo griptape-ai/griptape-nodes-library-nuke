@@ -65,6 +65,7 @@ _NODE_OUTPUT_SITUATION = "save_node_output"
 _NUKE_PATH_SETTING = "nuke.nuke_path"
 _ANNOTATOR_NUKE_VERSION_SETTING = "nuke.annotator_nuke_version"
 _ENV_SETTING = "nuke.env"
+_EXECUTABLE_SETTING = "nuke.executable"
 
 _TEMP_SUFFIX: dict[str, str] = {
     "ThreeDUrlArtifact": ".obj",
@@ -831,7 +832,7 @@ class NukeScriptNode(SuccessFailureNode):
         inst = self._resolve_installation()
         if inst:
             return inst.executable_path
-        return _get_config_value("nuke.executable") or ""
+        return _get_config_value(_EXECUTABLE_SETTING) or ""
 
     # ------------------------------------------------------------------
     # Validation and execution

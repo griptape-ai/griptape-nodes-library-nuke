@@ -9,6 +9,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+_INSTALLATIONS_SETTING = "nuke.installations"
+
 
 def _parse_nuke_major(name: str) -> int:
     """Extract the major version integer from a Nuke executable name or path stem."""
@@ -93,7 +95,7 @@ def list_configured_installations(get_config_value: Callable[[str], Any]) -> lis
     by display name. The list form is what the engine persists in the user config;
     the dict form is the library default that avoids the engine's set()-based list merge.
     """
-    raw = get_config_value("nuke.installations") or {}
+    raw = get_config_value(_INSTALLATIONS_SETTING) or {}
     if isinstance(raw, list):
         return [NukeInstallation.from_dict(d) for d in raw]
     return [NukeInstallation.from_dict({"display_name": name, **data}) for name, data in raw.items()]
