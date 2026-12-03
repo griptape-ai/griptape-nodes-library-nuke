@@ -638,10 +638,11 @@ class NukeGizmoPublisher:
 
     def _has_start_node(self) -> bool:
         # GetTopLevelFlowRequest is WORKFLOW-scoped and resolves against whatever workflow is
-        # bound in the caller's context. _validate() runs before anything binds one, so this
-        # names the workflow being published explicitly rather than leaving it unbound.
-        with GriptapeNodes.ContextManager().workflow(self._workflow_name):
-            result = GriptapeNodes.handle_request(GetTopLevelFlowRequest())
+        # bound in the caller's context. The engine's PublishWorkflowRequest dispatch binds
+        # the workflow being published before calling this handler, and asyncio.to_thread
+        # propagates that binding into this thread, so it is already the right one -- pushing
+        # it again here would raise WorkflowAlreadyOpenError.
+        result = GriptapeNodes.handle_request(GetTopLevelFlowRequest())
         if not isinstance(result, GetTopLevelFlowResultSuccess) or result.flow_name is None:
             return False
         control_flow = GriptapeNodes.FlowManager().get_flow_by_name(result.flow_name)
