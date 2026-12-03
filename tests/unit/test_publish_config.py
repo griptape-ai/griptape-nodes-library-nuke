@@ -8,16 +8,7 @@ from publish_gizmo.publish_config import (
     GIZMO_INSTALL_PATH,
     GIZMO_PATH,
     VERSION,
-    saved_publish_config,
 )
-
-
-def test_the_remembered_configuration_is_returned_as_is() -> None:
-    assert saved_publish_config({VERSION: 3}) == {VERSION: 3}
-
-
-def test_a_workflow_never_published_has_nothing_saved() -> None:
-    assert saved_publish_config(None) == {}
 
 
 def test_the_nuke_configuration_node_holds_every_remembered_setting() -> None:

@@ -2,7 +2,7 @@
 
 Called by the engine when the frontend opens the publish dialog for the Nuke publisher.
 Returns the fields to display and pre-populates them from the settings the last publish
-remembered (see ``publish_config.saved_publish_config``).
+remembered, on the workflow's Nuke Configuration node.
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ from publish_gizmo.nuke_discovery import (
     normalize_path_str,
 )
 from publish_gizmo.output_paths import absolutize
-from publish_gizmo.publish_config import saved_publish_config
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +32,7 @@ logger = logging.getLogger(__name__)
 def get_nuke_publish_options(request: GetPublishOptionsRequest) -> GetPublishOptionsResultSuccess:
     """Build the list of fields for the Nuke publish dialog."""
     # With no selections yet, the dialog opens on what the last publish remembered.
-    current: dict = request.current_selections or saved_publish_config(request.configuration)
+    current: dict = request.current_selections or request.configuration or {}
 
     gizmo_candidates = compute_gizmo_install_path_choices()
     gizmo_choices = gizmo_candidates + [GIZMO_INSTALL_CUSTOM]

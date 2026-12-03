@@ -55,7 +55,6 @@ from publish_gizmo.publish_config import (
     GIZMO_INSTALL_PATH,
     GIZMO_PATH,
     VERSION,
-    saved_publish_config,
 )
 
 if TYPE_CHECKING:
@@ -651,7 +650,7 @@ class NukeGizmoPublisher:
     # -- Version management --
 
     def _get_saved_version(self) -> int | None:
-        v = saved_publish_config(self._configuration).get(VERSION)
+        v = (self._configuration or {}).get(VERSION)
         if v is not None:
             return int(v)
         v = self._metadata.get("version")
