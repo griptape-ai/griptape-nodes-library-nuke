@@ -561,7 +561,7 @@ Parameter descriptor fields:
 
 | Field | Notes |
 |---|---|
-| `node` | Node name. Addresses inputs in `NukeExecuteWorkflowRequest` |
+| `node` | Node name. Addresses inputs in `NukeExecuteWorkflowRequest`. **Not a fixed string** — read it from this response, do not assume `Start Flow` / `End Flow`; a workflow author can rename the start/end node to anything |
 | `parameter` | Parameter name. Addresses inputs in `NukeExecuteWorkflowRequest` |
 | `name` | Author's display label, or `parameter` when absent. Never prefixed with `node` |
 | `type` | Always one of the value types in `value_types`. For a list parameter, the type of each item |
@@ -1052,6 +1052,12 @@ through one reader in the library, so they cannot disagree.
 | `inputs` | `dict` | `{node: {parameter: value_descriptor}}` for the start-flow side, matching describe's `inputs`. Empty when `inputs` was not requested or the workflow declares none |
 | `outputs` | `dict` | Same shape, for the end-flow side, matching describe's `outputs` |
 | `unavailable` | `list[dict]` | `{section, node, parameter, reason}` for declared parameters the engine would not answer for, or whose value has no host form. Reported, not omitted: an absent entry and an empty one mean different things to a host building a knob |
+
+**The top-level keys of `inputs` and `outputs` are node names read from `NukeDescribeWorkflowRequest`, never a fixed string.** Every example below happens to use a workflow whose end node is named
+`End Flow`, because that is this library's core node's name — but an author can rename it (for
+example, this library's own `Nuke End Flow`), and the key changes with it. Look up the current
+node name from `describe`'s `outputs[].node` and index with that; do not hardcode `"End Flow"` as
+a dict key.
 
 ```json
 {
