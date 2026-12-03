@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import tempfile
+from typing import NamedTuple
 
 from script_parser.annotation import ExposedKnob, GriptapeAnnotation
 from script_parser.knob_filter import filter_nodes, get_filter
@@ -94,6 +95,13 @@ def write_sidecar(
     _atomic_write_json(sidecar_path, data)
 
 
+class SidecarSnapshot(NamedTuple):
+    annotations: list[GriptapeAnnotation]
+    expose_knobs: list[ExposedKnob]
+    is_stale: bool = False
+    knob_schema: dict[str, dict] | None = None
+
+
 def read_sidecar(
     sidecar_path: str,
     script_path: str,
@@ -106,11 +114,19 @@ def read_sidecar(
     Raises FileNotFoundError if the sidecar does not exist and ValueError if
     the sidecar contains malformed JSON.
     """
+    snapshot = read_sidecar_snapshot(sidecar_path, script_path)
+    return snapshot.annotations, snapshot.expose_knobs, snapshot.is_stale
+
+
+def read_sidecar_snapshot(sidecar_path: str, script_path: str) -> SidecarSnapshot:
     try:
         with open(sidecar_path, encoding="utf-8") as f:
             data = json.load(f)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Malformed sidecar JSON: {sidecar_path}") from exc
+
+    if not isinstance(data, dict) or not isinstance(data.get("annotations", []), list):
+        raise ValueError(f"Invalid sidecar structure: {sidecar_path}")
 
     stored_hash = data.get("script_hash", "")
     current_hash = compute_script_hash(script_path)
@@ -120,24 +136,43 @@ def read_sidecar(
     expose_knobs: list[ExposedKnob] = []
 
     for entry in data.get("annotations", []):
-        if entry.get("gt_role"):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid annotation in sidecar: {sidecar_path}")
+        role = entry.get("gt_role")
+        if role:
+            if role not in ("input", "output") or not all(
+                isinstance(entry.get(key), str) and entry[key] for key in ("node", "gt_name")
+            ):
+                raise ValueError(f"Invalid input or output annotation in sidecar: {sidecar_path}")
+            for key in ("gt_type", "gt_label"):
+                if entry.get(key) is not None and not isinstance(entry[key], str):
+                    raise ValueError(f"Invalid {key} in sidecar: {sidecar_path}")
             annotations.append(
                 GriptapeAnnotation(
                     node_name=entry["node"],
-                    role=entry.get("gt_role", ""),
-                    gt_name=entry.get("gt_name", ""),
-                    gt_type=entry.get("gt_type", ""),
+                    role=role,
+                    gt_name=entry["gt_name"],
+                    gt_type=entry.get("gt_type") or "",
                     gt_label=entry.get("gt_label"),
                 )
             )
         else:
-            for item in entry.get("gt_expose", []):
+            exposed = entry.get("gt_expose", [])
+            if not isinstance(exposed, list):
+                raise ValueError(f"Invalid exposed knobs in sidecar: {sidecar_path}")
+            for item in exposed:
+                if not isinstance(item, dict) or not isinstance(item.get("knob", ""), str):
+                    raise ValueError(f"Invalid exposed knob in sidecar: {sidecar_path}")
                 ref = item.get("knob", "")
                 if "." not in ref:
                     continue
                 target_node, _, target_knob = ref.partition(".")
                 if not target_node or not target_knob:
                     continue
+                if not isinstance(entry.get("node"), str) or not entry["node"]:
+                    raise ValueError(f"Missing source node for exposed knob in sidecar: {sidecar_path}")
+                if item.get("type") is not None and not isinstance(item["type"], str):
+                    raise ValueError(f"Invalid exposed knob type in sidecar: {sidecar_path}")
                 expose_knobs.append(
                     ExposedKnob(
                         source_node=entry["node"],
@@ -149,7 +184,26 @@ def read_sidecar(
                     )
                 )
 
-    return annotations, expose_knobs, is_stale
+    try:
+        knob_schema = _knob_schema_nodes(data)
+    except ValueError as exc:
+        raise ValueError(f"Invalid knob schema in sidecar: {sidecar_path}") from exc
+    return SidecarSnapshot(annotations, expose_knobs, is_stale, knob_schema)
+
+
+def _knob_schema_nodes(data: dict) -> dict[str, dict] | None:
+    section = data.get("knob_schema")
+    if section is None:
+        return None
+    if not isinstance(section, dict) or not isinstance(nodes := section.get("nodes"), dict):
+        raise ValueError("Expected a node mapping")
+    for node in nodes.values():
+        if not isinstance(node, dict) or not isinstance(knobs := node.get("knobs", {}), dict):
+            raise ValueError("Expected a knob mapping")
+        for knob in knobs.values():
+            if not isinstance(knob, dict) or not isinstance(knob.get("type", ""), str):
+                raise ValueError("Expected knob metadata with a string type")
+    return nodes
 
 
 def write_knob_schema(
@@ -199,7 +253,9 @@ def read_knob_schema(sidecar_path: str) -> dict[str, dict] | None:
             data = json.load(f)
     except (FileNotFoundError, OSError, json.JSONDecodeError):
         return None
-    section = data.get("knob_schema")
-    if not isinstance(section, dict):
+    if not isinstance(data, dict):
         return None
-    return section.get("nodes")
+    try:
+        return _knob_schema_nodes(data)
+    except ValueError:
+        return None

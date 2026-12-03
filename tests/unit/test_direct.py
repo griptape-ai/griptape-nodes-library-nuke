@@ -155,6 +155,21 @@ def test_result_parses_output_paths_from_output_manifest_file(tmp_path) -> None:
     assert result.return_code == 0
 
 
+@pytest.mark.parametrize("return_code", [0, 1])
+def test_result_keeps_stdout_and_stderr(return_code: int) -> None:
+    proc = _mock_process()
+    proc.returncode = return_code
+    proc.communicate.return_value = ("script callback\n", "runner diagnostic\n")
+    provider = _make_provider()
+    with patch("execution.direct.subprocess.Popen", return_value=proc):
+        handle = provider.submit(_make_manifest())
+    result = provider.result(handle)
+
+    assert result.return_code == return_code
+    assert result.stdout == ["script callback"]
+    assert result.log == ["runner diagnostic"]
+
+
 def test_init_raises_when_installation_set_without_runner_script() -> None:
     from execution.installations import NukeInstallation
 

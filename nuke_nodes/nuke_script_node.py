@@ -6,26 +6,36 @@ import logging
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import tempfile
 import urllib.request
 import uuid
+from collections import deque
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
 from griptape_nodes.common.macro_parser import ParsedMacro
 from griptape_nodes.common.macro_parser.exceptions import MacroSyntaxError
-from griptape_nodes.common.sequences.models import Sequence
-from griptape_nodes.exe_types.core_types import NodeMessageResult, Parameter, ParameterGroup
-from griptape_nodes.exe_types.node_types import SuccessFailureNode
+from griptape_nodes.common.sequences.models import Sequence, SequenceEntry
+from griptape_nodes.exe_types.core_types import (
+    NodeMessageResult,
+    Parameter,
+    ParameterGroup,
+    ParameterMessage,
+    ParameterMode,
+)
+from griptape_nodes.exe_types.node_types import NodeDependencies, SuccessFailureNode, VariableAccess, VariableReference
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.exe_types.variable_resolver import VariableResolver
 from griptape_nodes.files.file import File
+from griptape_nodes.files.path_utils import normalize_path_for_platform
 from griptape_nodes.files.project_file import ProjectFileDestination
 from griptape_nodes.retained_mode.events.config_events import GetConfigValueRequest, GetConfigValueResultSuccess
 from griptape_nodes.retained_mode.events.os_events import (
     DeleteFileRequest,
+    DeletionBehavior,
     MakeDirectoryRequest,
     ScanSequencesRequest,
     ScanSequencesResultSuccess,
@@ -34,6 +44,7 @@ from griptape_nodes.retained_mode.events.os_events import (
 )
 from griptape_nodes.retained_mode.events.project_events import GetPathForMacroRequest, GetPathForMacroResultSuccess
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+from griptape_nodes.retained_mode.variable_types import VariableScope
 from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
 from griptape_nodes.traits.file_system_picker import FileSystemPicker
 from griptape_nodes.traits.options import Options
@@ -41,6 +52,7 @@ from griptape_nodes.traits.slider import Slider
 
 from execution.direct import _STRIPPED_PYTHON_VARS, _STRIPPED_QT_VARS, DirectSubprocessProvider
 from execution.installations import NukeInstallation, find_installation, merged_installations
+from execution.provider import JobResult
 from nuke_host_api.value_types import nuke_frame_pattern
 from nuke_nodes.script_path import (
     ScriptPathResolution,
@@ -53,14 +65,26 @@ from nuke_plugin.installer import get_plugin_path
 from nuke_runner.manifest import JobManifest, KnobOverride, ManifestInput, ManifestOutput
 from script_parser.annotation import ExposedKnob, GriptapeAnnotation
 from script_parser.knob_type_map import griptape_type_for_knob, resolve_exposed_knob_type
-from script_parser.parser import ParsedNode, parse_script
-from script_parser.sidecar import read_knob_schema, read_sidecar
+from script_parser.sidecar import SidecarSnapshot, read_sidecar_snapshot
 
 _RUNNER_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "nuke_runner", "runner.py"))
 _BAKE_RUNNER_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "nuke_runner", "baker.py"))
 
 _SEQUENCE_OUTPUT_FRAME_PATTERN = "frame_####.png"
 _NODE_OUTPUT_SITUATION = "save_node_output"
+_MAX_LOG_EVENTS = 100
+_FAILURE_LOG_LINES = 5
+_MAX_LOG_LINE_LENGTH = 500
+
+_NO_ANNOTATIONS_WARNING = (
+    "This node has no inputs or outputs. Click Open in Nuke to annotate the script, then click Refresh UI."
+)
+_STALE_ANNOTATIONS_WARNING = (
+    "The Nuke script has changed since it was annotated. "
+    "Click Open in Nuke to review and update the annotations, then click Refresh UI."
+)
+
+_logger = logging.getLogger("griptape_nodes.nuke")
 
 # Library settings, read with GetConfigValueRequest.
 # Extra plugin/gizmo directories put on NUKE_PATH for every Nuke launch.
@@ -79,6 +103,17 @@ _TEMP_SUFFIX: dict[str, str] = {
 }
 
 
+class _SidecarState(NamedTuple):
+    annotations: list[GriptapeAnnotation]
+    expose_knobs: list[ExposedKnob]
+    error: str | None = None
+    knob_schema: dict[str, dict] | None = None
+
+
+class _RenderPublicationError(RuntimeError):
+    pass
+
+
 class SequencePathAndRange(NamedTuple):
     """A frame sequence as a Nuke-readable path plus its inclusive frame range."""
 
@@ -90,7 +125,7 @@ class SequencePathAndRange(NamedTuple):
 def _get_config_value(category_and_key: str) -> Any:
     """Return an engine setting, or None when it is unset."""
     result = GriptapeNodes.handle_request(GetConfigValueRequest(category_and_key=category_and_key))
-    if isinstance(result, GetConfigValueResultSuccess):
+    if isinstance(result, GetConfigValueResultSuccess) and result.succeeded():
         return result.value
     return None
 
@@ -292,9 +327,6 @@ class NukeScriptNode(SuccessFailureNode):
         super().__init__(name, metadata)
         self._dynamic_param_names: list[str] = []
         self._dynamic_group_names: list[str] = []
-        self._annotations: list[GriptapeAnnotation] = []
-        self._expose_knobs: list[ExposedKnob] = []
-        self._parsed_nodes: list[ParsedNode] = []
 
         script_path_param = ParameterString(
             name="script_path",
@@ -312,6 +344,8 @@ class NukeScriptNode(SuccessFailureNode):
             FileSystemPicker(allow_files=True, allow_directories=False, file_extensions=[".nk"])
         )
         self.add_parameter(script_path_param)
+        self._annotation_warning = ParameterMessage(name="annotation_warning", variant="warning", value="", hide=True)
+        self.add_node_element(self._annotation_warning)
 
         try:
             installation_choices = [i.display_name for i in merged_installations(_get_config_value)]
@@ -462,12 +496,8 @@ class NukeScriptNode(SuccessFailureNode):
             if nuke_path_dirs:
                 env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
 
-        self._ensure_annotations()
-        overrides: list[KnobOverride] = []
-        for ek in self._expose_knobs:
-            raw = self.get_parameter_value(ek.param_name)
-            if raw not in (None, ""):
-                overrides.append(KnobOverride(node=ek.target_node, knob=ek.target_knob, value=_coerce_knob_value(raw)))
+        sidecar = self._load_annotations(script_path)
+        overrides = self._build_knob_overrides(sidecar.expose_knobs)
 
         try:
             cmd, launch_env = _build_open_in_nuke_launch(nuke_exe, script_path, overrides, env)
@@ -481,7 +511,7 @@ class NukeScriptNode(SuccessFailureNode):
                 "Nuke is open with the Griptape Annotator panel. "
                 "Open it from Panels > Griptape Annotator, annotate your script, "
                 "then save the .gt.json sidecar. "
-                "Back in Griptape, re-select the script path to pick up the changes."
+                "Back in Griptape, click Refresh UI to pick up the changes."
             ),
             altered_workflow_state=False,
         )
@@ -498,10 +528,13 @@ class NukeScriptNode(SuccessFailureNode):
         self._refresh_installation_choices()
         script_path = self._existing_script_path()
         if script_path is None:
+            self._set_annotation_warning("")
             return NodeMessageResult(
                 success=True, details="Installation choices refreshed.", altered_workflow_state=True
             )
-        self._refresh_dynamic_ports(script_path)
+        error = self._refresh_dynamic_ports(script_path)
+        if error is not None:
+            return NodeMessageResult(success=False, details=error, altered_workflow_state=False)
         return NodeMessageResult(success=True, details="UI refreshed.", altered_workflow_state=True)
 
     def _refresh_installation_choices(self) -> None:
@@ -521,57 +554,85 @@ class NukeScriptNode(SuccessFailureNode):
         if current not in choices:
             self.set_parameter_value("nuke_installation", choices[0])
 
+    def set_parameter_value(
+        self,
+        param_name: str,
+        value: Any,
+        *,
+        initial_setup: bool = False,
+        emit_change: bool = True,
+        skip_before_value_set: bool = False,
+    ) -> None:
+        super().set_parameter_value(
+            param_name,
+            value,
+            initial_setup=initial_setup,
+            emit_change=emit_change,
+            skip_before_value_set=skip_before_value_set,
+        )
+        if initial_setup and param_name == "script_path" and hasattr(self, "_annotation_warning"):
+            # Saved parameters and connections are restored separately. Graph access for
+            # flow variables must wait until restoration has finished.
+            path = self._resolve_script_path_text(value, resolve_flow_variables=False).path
+            self._load_annotations(path)
+
     def after_value_set(self, parameter: Parameter, value: Any) -> None:
-        if parameter.name == "script_path" and value:
+        if parameter.name == "script_path":
             resolved = self._resolve_script_path_text(value).path
-            if resolved is not None:
+            if resolved is None:
+                self._set_annotation_warning("")
+            else:
                 self._refresh_dynamic_ports(resolved)
 
-    def _refresh_dynamic_ports(self, script_path: str) -> None:  # noqa: C901
-        # Absorb any user-defined params not yet tracked — e.g. params left behind by a
-        # broken restore where element_modification_commands partially succeeded.
-        for p in self.parameters:
-            if p.user_defined and p.name not in self._dynamic_param_names:
-                self._dynamic_param_names.append(p.name)
+    def _refresh_dynamic_ports(self, script_path: str) -> str | None:
+        sidecar = self._load_annotations(script_path)
+        if sidecar.error is not None:
+            return sidecar.error
+        try:
+            parameters = self._dynamic_parameters(sidecar)
+        except ValueError as exc:
+            message = self._sidecar_error_message(script_path, exc)
+            self._set_annotation_warning(message)
+            return message
 
-        for gname in self._dynamic_group_names:
-            self.remove_parameter_element_by_name(gname)
-        self._dynamic_group_names.clear()
-        for name in self._dynamic_param_names:
+        old_names = {p.name for p in self.parameters if p.user_defined} | set(self._dynamic_param_names)
+        for name in self._dynamic_group_names:
             self.remove_parameter_element_by_name(name)
-        self._dynamic_param_names.clear()
-        self._annotations.clear()
-        self._expose_knobs.clear()
-        self._parsed_nodes.clear()
+        for name in sorted(old_names):
+            self.remove_parameter_element_by_name(name)
 
-        if not os.path.exists(script_path):
-            return
+        groups = list(dict.fromkeys(p.parent_element_name for p in parameters if p.parent_element_name))
+        for name in groups:
+            self.add_node_element(ParameterGroup(name=name))
+        for parameter in parameters:
+            self.add_parameter(parameter)
+        self._dynamic_group_names[:] = groups
+        self._dynamic_param_names[:] = [p.name for p in parameters]
+        self.metadata["_nuke_dynamic_groups"] = groups
+        self._move_status_to_bottom()
+        return None
 
-        with open(script_path, encoding="utf-8") as f:
-            text = f.read()
-        self._parsed_nodes = parse_script(text)
+    def _dynamic_parameters(self, sidecar: _SidecarState) -> list[Parameter]:
+        parameters = [self._annotation_parameter(ann) for ann in sidecar.annotations]
+        names = {p.name for p in parameters}
+        if len(names) != len(parameters):
+            raise ValueError("Duplicate input or output names")
+        for knob in sidecar.expose_knobs:
+            if knob.param_name in names:
+                raise ValueError(f"Duplicate port or control name: {knob.param_name}")
+            parameters.append(self._exposed_knob_parameter(knob, sidecar.knob_schema))
+            names.add(knob.param_name)
+        groups = {p.parent_element_name for p in parameters if p.parent_element_name}
+        static_names = {p.name for p in self.parameters if not p.user_defined}
+        static_names.update({"Advanced", "Status", "annotation_warning"})
+        if collisions := (static_names & (names | groups)) | (groups & names):
+            raise ValueError(f"Conflicting port or group names: {', '.join(sorted(collisions))}")
+        return parameters
 
-        sidecar_path = os.path.splitext(script_path)[0] + ".gt.json"
-        if os.path.exists(sidecar_path):
-            try:
-                annotations, expose_knobs, is_stale = read_sidecar(sidecar_path, script_path)
-                if is_stale:
-                    print(
-                        f"WARNING: {sidecar_path} is stale (script may have been saved after annotation).",
-                        flush=True,
-                    )
-                self._annotations = annotations
-                self._expose_knobs = expose_knobs
-            except Exception as exc:
-                print(
-                    f"WARNING: Could not read sidecar {sidecar_path}: {exc}.",
-                    flush=True,
-                )
-
-        for ann in self._annotations:
-            if ann.role != "input":
-                continue
-            param = Parameter(
+    @staticmethod
+    def _annotation_parameter(ann: GriptapeAnnotation) -> Parameter:
+        if ann.role == "input":
+            return Parameter(
                 name=ann.gt_name,
                 type=ann.gt_type or "str",
                 input_types=[
@@ -588,112 +649,56 @@ class NukeScriptNode(SuccessFailureNode):
                 allow_output=False,
                 user_defined=True,
             )
-            self.add_parameter(param)
-            self._dynamic_param_names.append(ann.gt_name)
+        name = ann.gt_name
+        display_name = ann.gt_label or name
+        if ann.gt_type in {"ThreeDUrlArtifact", "GLTFUrlArtifact"}:
+            from griptape_nodes.exe_types.param_types.parameter_three_d import Parameter3D  # noqa: PLC0415
 
-        has_outputs = any(ann.role == "output" for ann in self._annotations)
-        if has_outputs:
-            outputs_group = ParameterGroup(name="Outputs")
-            self.add_node_element(outputs_group)
-            self._dynamic_group_names.append("Outputs")
-
-        for ann in self._annotations:
-            if ann.role == "input":
-                continue
-            if ann.gt_type in {"ThreeDUrlArtifact", "GLTFUrlArtifact"}:
-                try:
-                    from griptape_nodes.exe_types.param_types.parameter_three_d import (
-                        Parameter3D,  # type: ignore[import-not-found]  # noqa: PLC0415
-                    )
-
-                    param = Parameter3D(
-                        name=ann.gt_name,
-                        display_name=ann.gt_label or ann.gt_name,
-                        tooltip=f"3D geometry output from Nuke node {ann.node_name!r}",
-                        allow_input=False,
-                        allow_property=False,
-                        user_defined=True,
-                    )
-                    param.parent_element_name = "Outputs"
-                except ImportError:
-                    param = Parameter(
-                        name=ann.gt_name,
-                        type="ThreeDUrlArtifact",
-                        default_value="",
-                        display_name=ann.gt_label or ann.gt_name,
-                        tooltip=f"3D geometry output from Nuke node {ann.node_name!r}",
-                        allow_input=False,
-                        allow_property=False,
-                        user_defined=True,
-                        parent_element_name="Outputs",
-                    )
-            # ImageSequenceArtifact: backward-compat for sidecars annotated before engine 0.93
-            elif ann.gt_type in ("ImageSequenceArtifact", "Sequence"):
-                param = Parameter(
-                    name=ann.gt_name,
-                    type="Sequence",
-                    output_type="Sequence",
-                    default_value=None,
-                    display_name=ann.gt_label or ann.gt_name,
-                    tooltip=f"Image sequence output from Nuke node {ann.node_name!r}",
-                    allow_input=False,
-                    allow_property=False,
-                    user_defined=True,
-                    parent_element_name="Outputs",
-                )
-            else:
-                param = Parameter(
-                    name=ann.gt_name,
-                    type=ann.gt_type or "str",
-                    default_value="",
-                    display_name=ann.gt_label or ann.gt_name,
-                    tooltip=f"Output from Nuke node {ann.node_name!r}",
-                    allow_input=False,
-                    allow_property=False,
-                    user_defined=True,
-                    parent_element_name="Outputs",
-                )
-            self.add_parameter(param)
-            self._dynamic_param_names.append(ann.gt_name)
-
-        knob_schema: dict[str, dict] | None = None
-        if os.path.exists(sidecar_path):
-            knob_schema = read_knob_schema(sidecar_path)
-
-        seen_groups: set[str] = set()
-        for ek in self._expose_knobs:
-            if ek.param_name in self._dynamic_param_names:
-                continue
-            group_name = ek.target_node
-            if group_name not in seen_groups:
-                group = ParameterGroup(name=group_name)
-                self.add_node_element(group)
-                self._dynamic_group_names.append(group_name)
-                seen_groups.add(group_name)
-            if ek.knob_type:
-                gt_type = griptape_type_for_knob(ek.knob_type)
-            else:
-                gt_type = resolve_exposed_knob_type(ek.target_node, ek.target_knob, knob_schema)
-            # Numeric types use None default (renders as empty number input = no override).
-            # String types use "" default for the same semantic.
-            default: float | str | None = None if gt_type in {"float", "int"} else ""
-            param = Parameter(
-                name=ek.param_name,
-                type=gt_type,
-                default_value=default,
-                display_name=ek.target_knob,
-                tooltip=f"Override for {ek.knob_ref}",
-                allow_output=False,
+            param = Parameter3D(
+                name=name,
+                display_name=display_name,
+                tooltip=f"3D geometry output from Nuke node {ann.node_name!r}",
+                allow_input=False,
+                allow_property=False,
                 user_defined=True,
-                parent_element_name=group_name,
             )
-            if gt_type == "float":
-                param.add_trait(Slider(min_val=-10.0, max_val=10.0))
-            self.add_parameter(param)
-            self._dynamic_param_names.append(ek.param_name)
+            param.parent_element_name = "Outputs"
+            return param
 
-        self.metadata["_nuke_dynamic_groups"] = list(self._dynamic_group_names)
-        self._move_status_to_bottom()
+        output_type = "Sequence" if ann.gt_type in {"ImageSequenceArtifact", "Sequence"} else ann.gt_type or "str"
+        return Parameter(
+            name=name,
+            type=output_type,
+            output_type=output_type,
+            default_value=None if output_type == "Sequence" else "",
+            display_name=display_name,
+            tooltip=f"Output from Nuke node {ann.node_name!r}",
+            allow_input=False,
+            allow_property=False,
+            user_defined=True,
+            parent_element_name="Outputs",
+        )
+
+    @staticmethod
+    def _exposed_knob_parameter(knob: ExposedKnob, schema: dict[str, dict] | None) -> Parameter:
+        knob_type = (
+            griptape_type_for_knob(knob.knob_type)
+            if knob.knob_type
+            else resolve_exposed_knob_type(knob.target_node, knob.target_knob, schema)
+        )
+        parameter = Parameter(
+            name=knob.param_name,
+            type=knob_type,
+            default_value=None if knob_type in {"float", "int"} else "",
+            display_name=knob.target_knob,
+            tooltip=f"Override for {knob.knob_ref}",
+            allow_output=False,
+            user_defined=True,
+            parent_element_name=knob.target_node,
+        )
+        if knob_type == "float":
+            parameter.add_trait(Slider(min_val=-10.0, max_val=10.0))
+        return parameter
 
     def _move_status_to_bottom(self) -> None:
         if not hasattr(self, "status_component"):
@@ -702,19 +707,89 @@ class NukeScriptNode(SuccessFailureNode):
         self.remove_node_element(status_group)
         self.add_node_element(status_group)
 
-    def _ensure_annotations(self) -> None:
-        """Rebuild _annotations and _expose_knobs from the script if lost across workflow reload."""
-        if self._annotations or self._expose_knobs:
-            return
-        script_path = self._existing_script_path()
-        if script_path is None:
-            return
-        sidecar_path = os.path.splitext(script_path)[0] + ".gt.json"
-        if os.path.exists(sidecar_path):
-            annotations, expose_knobs, is_stale = read_sidecar(sidecar_path, script_path)
-            if not is_stale:
-                self._annotations = annotations
-                self._expose_knobs = expose_knobs
+    @staticmethod
+    def _sidecar_path(script_path: str) -> str:
+        return os.path.splitext(script_path)[0] + ".gt.json"
+
+    def _set_annotation_warning(self, message: str) -> None:
+        if self._annotation_warning.value != message:
+            self._annotation_warning.value = message
+        hidden = not message
+        if self._annotation_warning.hide != hidden:
+            self._annotation_warning.hide = hidden
+
+    def _load_annotations(self, script_path: str | None) -> _SidecarState:
+        if script_path is None or not os.path.isfile(script_path):
+            self._set_annotation_warning("")
+            return _SidecarState([], [])
+
+        sidecar_path = self._sidecar_path(script_path)
+        snapshot = SidecarSnapshot([], [])
+        error: OSError | ValueError | None = None
+        try:
+            snapshot = read_sidecar_snapshot(sidecar_path, script_path)
+        except FileNotFoundError as exc:
+            if exc.filename != sidecar_path:
+                error = exc
+        except (OSError, ValueError) as exc:
+            error = exc
+
+        if error is not None:
+            message = self._sidecar_error_message(script_path, error)
+            self._set_annotation_warning(message)
+            return _SidecarState([], [], message)
+
+        warnings = []
+        if snapshot.is_stale:
+            warnings.append(_STALE_ANNOTATIONS_WARNING)
+        if not snapshot.annotations:
+            warnings.append(_NO_ANNOTATIONS_WARNING)
+        self._set_annotation_warning(" ".join(warnings))
+        return _SidecarState(snapshot.annotations, snapshot.expose_knobs, knob_schema=snapshot.knob_schema)
+
+    def _sidecar_error_message(self, script_path: str, error: Exception) -> str:
+        return (
+            f"Could not read Nuke sidecar {self._sidecar_path(script_path)}: {error}. "
+            "Click Open in Nuke to repair the annotations, then click Refresh UI."
+        )
+
+    def refresh_annotation_warning_after_open(self) -> None:
+        if VariableResolver.contains_variable_macro(self.get_parameter_value("script_path")):
+            self._load_annotations(self._existing_script_path())
+
+    def _port_mismatch(self, script_path: str, sidecar: _SidecarState) -> str | None:
+        try:
+            proposed = self._dynamic_parameters(sidecar)
+        except ValueError as exc:
+            return self._sidecar_error_message(script_path, exc)
+
+        def signature(parameter: Parameter) -> tuple[str, str, frozenset[str], str | None, frozenset[ParameterMode]]:
+            modes = frozenset(parameter.allowed_modes)
+            inputs = frozenset(parameter.input_types) if ParameterMode.INPUT in modes else frozenset()
+            output = parameter.output_type if ParameterMode.OUTPUT in modes else None
+            return parameter.name, parameter.type, inputs, output, modes
+
+        expected = {signature(p) for p in proposed}
+        actual = {signature(p) for p in self.parameters if p.user_defined}
+        if actual != expected:
+            return "Nuke annotations do not match the node's ports and controls. Click Refresh UI before continuing."
+        return None
+
+    def get_node_dependencies(self) -> NodeDependencies | None:
+        dependencies = super().get_node_dependencies()
+        raw_path = self._get_raw_parameter_value("script_path")
+        if not isinstance(raw_path, str) or not VariableResolver.contains_variable_macro(raw_path):
+            return dependencies
+        try:
+            variables = ParsedMacro(raw_path).get_variables()
+        except MacroSyntaxError:
+            return dependencies
+        if dependencies is None:
+            dependencies = NodeDependencies()
+        dependencies.variable_references.update(
+            VariableReference(variable.name, VariableScope.HIERARCHICAL, VariableAccess.READ) for variable in variables
+        )
+        return dependencies
 
     # ------------------------------------------------------------------
     # Artifact / path resolution
@@ -724,9 +799,9 @@ class NukeScriptNode(SuccessFailureNode):
         """Resolve the Script Path parameter, expanding variables and macros and anchoring relative text."""
         return self._resolve_script_path_text(self.get_parameter_value("script_path"))
 
-    def _resolve_script_path_text(self, raw: Any) -> ScriptPathResolution:
+    def _resolve_script_path_text(self, raw: Any, *, resolve_flow_variables: bool = True) -> ScriptPathResolution:
         """Resolve arbitrary Script Path text the same way _resolve_script_path does."""
-        if isinstance(raw, str) and VariableResolver.contains_variable_macro(raw):
+        if resolve_flow_variables and isinstance(raw, str) and VariableResolver.contains_variable_macro(raw):
             # Outside aprocess the engine leaves flow variables unsubstituted, and
             # GetPathForMacroRequest does not consult them. contains_variable_macro is
             # checked first so a plain path never touches the engine at all.
@@ -844,7 +919,6 @@ class NukeScriptNode(SuccessFailureNode):
     # ------------------------------------------------------------------
 
     def validate_before_node_run(self) -> list[Exception] | None:
-        self._ensure_annotations()
         errors: list[Exception] = []
 
         resolution = self._resolve_script_path()
@@ -884,10 +958,10 @@ class NukeScriptNode(SuccessFailureNode):
         stem, _ = os.path.splitext(self._resolve_node_output_path(param_name, ".png"))
         return f"{stem}/{_SEQUENCE_OUTPUT_FRAME_PATTERN}"
 
-    def _build_knob_overrides(self) -> list[KnobOverride]:
+    def _build_knob_overrides(self, expose_knobs: list[ExposedKnob]) -> list[KnobOverride]:
         """Collect the exposed-knob values the run should override."""
         overrides: list[KnobOverride] = []
-        for ek in self._expose_knobs:
+        for ek in expose_knobs:
             raw = self.get_parameter_value(ek.param_name)
             if raw not in (None, ""):
                 overrides.append(KnobOverride(node=ek.target_node, knob=ek.target_knob, value=_coerce_knob_value(raw)))
@@ -898,13 +972,15 @@ class NukeScriptNode(SuccessFailureNode):
         button: Button,  # noqa: ARG002
         details: ButtonDetailsMessagePayload,  # noqa: ARG002
     ) -> NodeMessageResult:
-        self._ensure_annotations()
         resolution = self._resolve_script_path()
         script_path = resolution.path
         baked_path = self.get_parameter_value("baked_script_path")
 
         if script_path is None or not os.path.exists(script_path):
             return NodeMessageResult(success=False, details=describe_failure(resolution), altered_workflow_state=False)
+        sidecar = self._load_annotations(script_path)
+        if error := sidecar.error or self._port_mismatch(script_path, sidecar):
+            return NodeMessageResult(success=False, details=error, altered_workflow_state=False)
         if not baked_path:
             return NodeMessageResult(
                 success=False, details="Set 'Baked Script Output Path' first.", altered_workflow_state=False
@@ -923,7 +999,7 @@ class NukeScriptNode(SuccessFailureNode):
             env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
 
         inputs: dict[str, ManifestInput] = {}
-        for ann in self._annotations:
+        for ann in sidecar.annotations:
             if ann.role == "input":
                 raw = self.get_parameter_value(ann.gt_name) or ""
                 if raw:
@@ -941,7 +1017,7 @@ class NukeScriptNode(SuccessFailureNode):
                     )
 
         outputs: dict[str, ManifestOutput] = {}
-        for ann in self._annotations:
+        for ann in sidecar.annotations:
             if ann.role == "input":
                 continue
             # A bake only rewrites knobs, so unlike process() it resolves the destination
@@ -960,7 +1036,7 @@ class NukeScriptNode(SuccessFailureNode):
                     type=ann.gt_type or "ImageArtifact",
                 )
 
-        knob_overrides = self._build_knob_overrides()
+        knob_overrides = self._build_knob_overrides(sidecar.expose_knobs)
 
         manifest = JobManifest(
             script=str(script_path),
@@ -988,37 +1064,143 @@ class NukeScriptNode(SuccessFailureNode):
             altered_workflow_state=False,
         )
 
+    @staticmethod
+    def _is_nonempty_file(path: str) -> bool:
+        try:
+            info = os.stat(normalize_path_for_platform(pathlib.Path(path)))
+        except OSError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+    @staticmethod
+    def _same_output_path(reported: str, assigned: str) -> bool:
+        try:
+            reported_path = normalize_path_for_platform(pathlib.Path(reported))
+            assigned_path = normalize_path_for_platform(pathlib.Path(assigned))
+        except (OSError, ValueError):
+            return False
+        return os.path.normcase(reported_path) == os.path.normcase(assigned_path)
+
+    @staticmethod
+    def _scan_sequence(path: str, first: int, last: int) -> Sequence | None:
+        result = GriptapeNodes.handle_request(ScanSequencesRequest(path=path, start_number=first, end_number=last))
+        if result.failed():
+            _logger.warning("Could not scan Nuke sequence %s: %s", path, result.result_details)
+            return None
+        if not isinstance(result, ScanSequencesResultSuccess) or len(result.sequences) != 1:
+            return None
+        sequence = result.sequences[0]
+        if len(sequence.present_numbers) != last - first + 1:
+            return None
+        requested = set(range(first, last + 1))
+        if sequence.present_numbers != requested or {entry.number for entry in sequence.entries} != requested:
+            return None
+        return sequence
+
+    @staticmethod
+    def _publish_sequence(entries: list[SequenceEntry], destination: str) -> None:
+        for entry in entries:
+            final_path = pathlib.Path(destination).with_name(pathlib.Path(entry.path).name)
+            try:
+                content = pathlib.Path(normalize_path_for_platform(pathlib.Path(entry.path))).read_bytes()
+            except OSError as exc:
+                raise _RenderPublicationError(f"Could not read rendered frame {entry.path}: {exc}") from exc
+            # Sequence files have always been raw Nuke output; keep the bytes and the fixed frame names.
+            result = GriptapeNodes.handle_request(
+                WriteFileRequest(
+                    file_path=str(final_path),
+                    content=content,
+                    skip_metadata_injection=True,
+                    coerce_extension_to_match_bytes=False,
+                )
+            )
+            if result.failed():
+                raise _RenderPublicationError(f"Could not publish Nuke frame {final_path}: {result.result_details}")
+
     def _publish_outputs(
         self,
         rendered: dict[str, str],
         declared: dict[str, ManifestOutput],
+        sequence_destinations: dict[str, str],
         frame_start: int,
         frame_end: int,
-    ) -> None:
-        """Turn each path the runner wrote into the artifact its parameter declares."""
-        for gt_name, path in rendered.items():
-            if gt_name not in declared:
-                logging.getLogger(__name__).warning("Nuke runner returned unknown output key %r; skipping", gt_name)
+    ) -> set[str]:
+        published: dict[str, Any] = {}
+        for name, spec in declared.items():
+            path = rendered.get(name)
+            if path is None or not self._same_output_path(path, spec.path):
                 continue
-            ann_type = declared[gt_name].type
-            if ann_type != "Sequence":
-                self.parameter_output_values[gt_name] = _path_to_artifact(ann_type, path)
-                continue
-            scan_result = GriptapeNodes.handle_request(
-                ScanSequencesRequest(path=path, start_number=frame_start, end_number=frame_end)
-            )
-            if not isinstance(scan_result, ScanSequencesResultSuccess) or not scan_result.sequences:
-                raise RuntimeError(f"No frames found for sequence at {path!r}")
-            self.parameter_output_values[gt_name] = scan_result.sequences[0]
+            if spec.type == "Sequence":
+                sequence = self._scan_sequence(spec.path, frame_start, frame_end)
+                if sequence is None or not all(self._is_nonempty_file(entry.path) for entry in sequence.entries):
+                    continue
+                destination = sequence_destinations[name]
+                self._publish_sequence(sequence.entries, destination)
+                output = self._scan_sequence(destination, frame_start, frame_end)
+                if output is None:
+                    raise _RenderPublicationError(f"Could not scan published Nuke sequence {destination}")
+                published[name] = output
+            elif self._is_nonempty_file(spec.path):
+                published[name] = _path_to_artifact(spec.type, spec.path)
+        for name, value in published.items():
+            self.parameter_output_values[name] = value
+        return set(published)
+
+    def _report_render_failure(self, message: str) -> None:
+        self._set_status_results(was_successful=False, result_details=f"FAILURE: {message}")
+        self._handle_failure_exception(RuntimeError(message))
+
+    @staticmethod
+    def _forward_runner_logs(result: JobResult) -> None:
+        errors: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
+        warnings: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
+        regular: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
+        for line in result.stdout[-_MAX_LOG_EVENTS:]:
+            regular.append(f"Nuke stdout: {line[:_MAX_LOG_LINE_LENGTH]}")
+        for line in result.log:
+            message = f"Nuke stderr: {line[:_MAX_LOG_LINE_LENGTH]}"
+            if line.startswith(("ERROR:", "FATAL:")):
+                errors.append(message)
+            elif line.startswith("WARNING:"):
+                warnings.append(message)
+            else:
+                regular.append(message)
+
+        total = len(result.stdout) + len(result.log)
+        limit = _MAX_LOG_EVENTS - (total > _MAX_LOG_EVENTS)
+        remaining = limit
+        selected: list[tuple[int, list[str]]] = []
+        for level, lines in ((logging.ERROR, errors), (logging.WARNING, warnings), (logging.INFO, regular)):
+            if remaining:
+                tail = list(lines)[-remaining:]
+                selected.append((level, tail))
+                remaining -= len(tail)
+        for level, lines in reversed(selected):
+            for line in lines:
+                _logger.log(level, "%s", line)
+        omitted = total - limit + remaining
+        if omitted:
+            _logger.warning("Omitted %d Nuke log lines.", omitted)
 
     def process(self) -> None:
         self._clear_execution_status()
-        self._ensure_annotations()
-
         resolution = self._resolve_script_path()
         if resolution.path is None:
             raise ValueError(describe_failure(resolution))
         script_path = resolution.path
+        sidecar = self._load_annotations(script_path)
+        if error := sidecar.error or self._port_mismatch(script_path, sidecar):
+            self._report_render_failure(error)
+            return
+
+        empty_sidecar_is_error = _get_config_value("nuke.empty_sidecar_is_error") is not False
+        if empty_sidecar_is_error and not sidecar.annotations:
+            self._report_render_failure(
+                _NO_ANNOTATIONS_WARNING
+                + " To run the script without inputs or outputs, turn off nuke.empty_sidecar_is_error in Library Settings."
+            )
+            return
+
         installation = self._resolve_installation()
         nuke_exe = self._resolve_nuke_exe()
         frame_start = int(self.get_parameter_value("frame_start") or 1001)
@@ -1033,10 +1215,12 @@ class NukeScriptNode(SuccessFailureNode):
         outputs: dict[str, ManifestOutput] = {}
         input_tmp_paths: list[str] = []
         output_tmp_paths: list[str] = []
+        sequence_destinations: dict[str, str] = {}
+        sequence_staging_dirs: list[str] = []
         _run_id = uuid.uuid4().hex[:8]
 
         try:
-            for ann in self._annotations:
+            for ann in sidecar.annotations:
                 if ann.role == "input":
                     raw_input = self.get_parameter_value(ann.gt_name) or ""
                     sequence = _sequence_to_path_and_range(raw_input, ann.gt_name)
@@ -1056,12 +1240,20 @@ class NukeScriptNode(SuccessFailureNode):
                     )
                 # ImageSequenceArtifact: backward-compat for sidecars annotated before engine 0.93
                 elif ann.gt_type in ("ImageSequenceArtifact", "Sequence"):
-                    seq_path = self._resolve_sequence_output_path(ann.gt_name)
-                    GriptapeNodes.handle_request(MakeDirectoryRequest(path=os.path.dirname(seq_path)))
+                    destination = pathlib.Path(self._resolve_sequence_output_path(ann.gt_name))
+                    staging_dir = destination.parent.with_name(f".{destination.parent.name}-{_run_id}")
+                    directory = GriptapeNodes.handle_request(
+                        MakeDirectoryRequest(path=str(staging_dir), exist_ok=False)
+                    )
+                    if directory.failed():
+                        self._report_render_failure(
+                            f"Could not create Nuke output directory: {directory.result_details}"
+                        )
+                        return
+                    sequence_staging_dirs.append(str(staging_dir))
+                    sequence_destinations[ann.gt_name] = destination.as_posix()
                     outputs[ann.gt_name] = ManifestOutput(
-                        path=seq_path,
-                        node=ann.node_name,
-                        type="Sequence",
+                        path=(staging_dir / destination.name).as_posix(), node=ann.node_name, type="Sequence"
                     )
                 else:
                     suffix = _TEMP_SUFFIX.get(ann.gt_type or "", ".png")
@@ -1080,7 +1272,7 @@ class NukeScriptNode(SuccessFailureNode):
                         type=ann.gt_type or "ImageArtifact",
                     )
 
-            knob_overrides = self._build_knob_overrides()
+            knob_overrides = self._build_knob_overrides(sidecar.expose_knobs)
 
             manifest = JobManifest(
                 script=script_path,
@@ -1089,22 +1281,51 @@ class NukeScriptNode(SuccessFailureNode):
                 knob_overrides=knob_overrides,
                 frame_range=[frame_start, frame_end],
                 env=env,
+                empty_sidecar_is_error=empty_sidecar_is_error,
             )
             provider = DirectSubprocessProvider(
                 nuke_exe=nuke_exe, runner_script=_RUNNER_SCRIPT, installation=installation
             )
             result = provider.result(provider.submit(manifest))
 
+            self._forward_runner_logs(result)
             if result.return_code != 0:
-                log_tail = "\n".join(result.log[-20:]) if result.log else "(no output)"
-                msg = f"Nuke exited with return code {result.return_code}:\n{log_tail}"
-                self._set_status_results(was_successful=False, result_details=f"FAILURE: {msg}")
-                self._handle_failure_exception(RuntimeError(msg))
+                message = f"Nuke exited with return code {result.return_code}. See Logs for details."
+                if result.log:
+                    tail = "\n".join(line[-_MAX_LOG_LINE_LENGTH:] for line in result.log[-_FAILURE_LOG_LINES:])
+                    message = f"{message}\n{tail}"
+                self._report_render_failure(message)
                 return
 
-            self._publish_outputs(result.outputs, outputs, frame_start, frame_end)
+            if not outputs:
+                self._set_status_results(was_successful=True, result_details="Script ran. No outputs were rendered.")
+                return
 
-            self._set_status_results(was_successful=True, result_details="Render complete.")
+            try:
+                published = self._publish_outputs(
+                    result.outputs, outputs, sequence_destinations, frame_start, frame_end
+                )
+            except _RenderPublicationError as exc:
+                self._report_render_failure(str(exc))
+                return
+            missing = outputs.keys() - published
+            if len(missing) == len(outputs):
+                self._report_render_failure(
+                    f"Nuke produced none of the declared outputs: {', '.join(sorted(missing))}."
+                )
+                return
+
+            message = "Render complete."
+            if missing:
+                message = f"Render complete with missing outputs: {', '.join(sorted(missing))}."
+                _logger.warning("%s", message)
+            self._set_status_results(was_successful=True, result_details=message)
         finally:
-            for p in input_tmp_paths + output_tmp_paths:
-                GriptapeNodes.handle_request(DeleteFileRequest(path=p, workspace_only=False))
+            for p in input_tmp_paths + output_tmp_paths + sequence_staging_dirs:
+                cleanup = GriptapeNodes.handle_request(
+                    DeleteFileRequest(
+                        path=p, workspace_only=False, deletion_behavior=DeletionBehavior.PERMANENTLY_DELETE
+                    )
+                )
+                if cleanup.failed():
+                    _logger.warning("Could not delete Nuke scratch file %s: %s", p, cleanup.result_details)
