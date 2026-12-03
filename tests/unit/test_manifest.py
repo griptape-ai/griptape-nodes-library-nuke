@@ -60,6 +60,17 @@ def test_manifest_round_trips_prd_canonical_json() -> None:
     assert roundtripped.env == manifest.env
 
 
+def test_empty_sidecar_policy_defaults_to_strict_for_older_manifests() -> None:
+    restored = JobManifest.from_json(PRD_CANONICAL_JSON)
+    assert restored.empty_sidecar_is_error is True
+
+
+def test_empty_sidecar_opt_out_survives_manifest_round_trip() -> None:
+    manifest = JobManifest(script="/comp.nk", empty_sidecar_is_error=False)
+    restored = JobManifest.from_json(manifest.to_json())
+    assert restored.empty_sidecar_is_error is False
+
+
 def test_manifest_forward_slashes_on_windows_paths() -> None:
     manifest = JobManifest(
         script="C:\\Users\\artist\\scripts\\comp.nk",

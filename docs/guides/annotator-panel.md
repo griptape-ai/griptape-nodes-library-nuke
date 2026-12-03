@@ -51,12 +51,12 @@ A decimal control accepts values from -10 to 10. A value outside that range is r
 
 A text value that reads as a number, such as `007`, is sent to Nuke as the number `7`.
 
-If Nuke cannot apply a value, or the node it belongs to is gone from the script, the render continues with the value saved in the script. Nuke notes this in its own log, which the node shows only if the run fails.
+If Nuke cannot apply a value, or the node it belongs to is gone from the script, the render continues with the value saved in the script. Look for the warning in the node's **Logs** section.
 
 ## When the script changes
 
-The `.gt.json` file stores a fingerprint of the `.nk` file. If you save the `.nk` after annotating it, the Overview tab shows the sidecar as stale and the node prints a warning that the file may be out of date. **Refresh UI** and setting `script_path` still read the file and build the inputs, outputs and controls from it.
+The `.gt.json` file stores a fingerprint of the `.nk` file. If you save the `.nk` after annotating it, the Overview tab and the Nuke Script node warn that the sidecar is stale. The node can render or bake with stale annotations when they still match its ports and controls, including after you reopen a workflow.
 
-When you reopen a workflow, a run ignores a `.gt.json` file that is out of date. No inputs are set, no outputs are rendered, and the node still reports "Render complete." Click **Refresh UI** before you run, or open the script in Nuke and mark an input, output or knob again to bring the file up to date.
+To clear the warning, open the script in Nuke, review and update the annotations in the Annotator, and click **Refresh UI** back in Griptape Nodes. The Annotator updates the fingerprint when it writes the sidecar. If annotations change the names, directions or types of ports or controls, the node asks you to click **Refresh UI** before rendering or baking. If the sidecar is unreadable or invalid, refresh leaves the existing ports and connections in place and shows a repair message.
 
-If you rename or delete a Nuke node that an annotation points to, that input, output or knob is skipped. The run can still finish as a success, with that output empty.
+If you rename or delete a Nuke node that an annotation points to, the runner skips that input, output or knob and logs a warning. The run fails if every declared output is skipped.
