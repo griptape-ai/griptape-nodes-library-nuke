@@ -52,11 +52,11 @@ Shown as **Nuke Version**. Pick the Nuke installation to run, from the copies of
 
 ### frame_start
 
-Shown as **Frame Start**. The first frame to render. It is 1001 until you change it. Negative frames are used as entered.
+Shown as **Frame Start**. The first frame to render. Defaults to 1001 and accepts zero and negative frame numbers. Publishing a **Sequence** output fails if **Frame Start** is negative.
 
 ### frame_end
 
-Shown as **Frame End**. The last frame to render. It is 1001 until you change it. The range applies to every output.
+Shown as **Frame End**. The last frame to render. Defaults to 1001 and accepts zero and negative frame numbers. The range applies to every output.
 
 ### open_in_nuke
 
@@ -88,7 +88,6 @@ Shown in the **Status** group. "Render complete." after a successful run. After 
 
 ## Edge cases
 
-- A frame value of 0 is treated as unset and becomes 1001, so setting `frame_start` or `frame_end` to 0 uses frame 1001.
 - Decimal controls accept values from -10 to 10 only. Whole-number controls have no limit.
 - When a **Nuke Version** is selected, renders and baked copies ignore `nuke_executable`, but a render still needs the path to exist.
 - If you save the `.nk` after annotating it, the sidecar is stale. A run after reopening the workflow sets no inputs, renders no outputs, and still reports "Render complete." Click **Refresh UI** first. See [When the script changes](../guides/annotator-panel.md#when-the-script-changes).
