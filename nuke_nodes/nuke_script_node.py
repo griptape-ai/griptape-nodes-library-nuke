@@ -62,9 +62,14 @@ _BAKE_RUNNER_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "
 _SEQUENCE_OUTPUT_FRAME_PATTERN = "frame_####.png"
 _NODE_OUTPUT_SITUATION = "save_node_output"
 
+# Library settings, read with GetConfigValueRequest.
+# Extra plugin/gizmo directories put on NUKE_PATH for every Nuke launch.
 _NUKE_PATH_SETTING = "nuke.nuke_path"
+# Nuke major version that picks the Annotator panel build when no installation is selected.
 _ANNOTATOR_NUKE_VERSION_SETTING = "nuke.annotator_nuke_version"
+# Env vars passed to every Nuke launch; the selected installation's env_overrides win on conflict.
 _ENV_SETTING = "nuke.env"
+# Fallback Nuke binary when neither the nuke_executable parameter nor an installation is set.
 _EXECUTABLE_SETTING = "nuke.executable"
 
 _TEMP_SUFFIX: dict[str, str] = {
