@@ -197,7 +197,7 @@ manifest, which makes the library load as FLAWED. A direct `uv` command needs
 - [Griptape Nodes](https://github.com/griptape-ai/griptape-nodes)
 - [Griptape Framework](https://github.com/griptape-ai/griptape)
 - [Griptape Nodes Directory](https://github.com/griptape-ai/griptape-nodes-directory)
-- [Griptape Discord](https://discord.gg/griptape)
+- [Griptape Discord](https://discord.com/invite/rpWWNmgGv9)
 - [Foundry Nuke plugin/gizmo path docs](https://learn.foundry.com/nuke/content/comp_environment/configuring_nuke/loading_gizmos_plugins_scripts.html)
 
 ## License
