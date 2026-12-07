@@ -688,6 +688,52 @@ class TestSettingsReads:
 
 
 class TestProcess:
+    @pytest.mark.parametrize(
+        ("frame_start", "frame_end", "expected_range"),
+        [
+            (0, 5, [0, 5]),
+            (-5, 0, [-5, 0]),
+            (None, 1005, [1001, 1005]),
+            (1000, None, [1000, 1001]),
+            ("", 1005, [1001, 1005]),
+            (1000, "", [1000, 1001]),
+        ],
+        ids=["zero-start", "zero-end", "unset-start", "unset-end", "blank-start", "blank-end"],
+    )
+    def test_manifest_preserves_explicit_frames_and_defaults_unset_frames(
+        self, tmp_path: Path, frame_start: int | str | None, frame_end: int | str | None, expected_range: list[int]
+    ) -> None:
+        from execution.provider import JobResult, JobStatus
+
+        nk_file = tmp_path / "test.nk"
+        nk_file.touch()
+        node = _make_node()
+        node.get_parameter_value = MagicMock(
+            side_effect={
+                "script_path": str(nk_file),
+                "nuke_executable": "/usr/bin/nuke",
+                "frame_start": frame_start,
+                "frame_end": frame_end,
+            }.get
+        )
+
+        with (
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as mock_provider,
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as mock_griptape,
+        ):
+            mock_griptape.ConfigManager.return_value.get_config_value.return_value = None
+            provider = mock_provider.return_value
+            provider.submit.return_value = "handle-123"
+            provider.result.return_value = JobResult(
+                handle="handle-123", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={}
+            )
+
+            node.process()
+
+        provider.submit.assert_called_once()
+        manifest = provider.submit.call_args.args[0]
+        assert manifest.frame_range == expected_range
+
     def test_sets_success_status_on_zero_return_code(self, tmp_path: Path) -> None:
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import GriptapeAnnotation

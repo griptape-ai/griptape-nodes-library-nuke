@@ -59,6 +59,7 @@ from script_parser.sidecar import read_knob_schema, read_sidecar
 _RUNNER_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "nuke_runner", "runner.py"))
 _BAKE_RUNNER_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "nuke_runner", "baker.py"))
 
+_DEFAULT_FRAME = 1001
 _SEQUENCE_OUTPUT_FRAME_PATTERN = "frame_####.png"
 _NODE_OUTPUT_SITUATION = "save_node_output"
 
@@ -135,6 +136,12 @@ def _sequence_to_path_and_range(value: Any, param_name: str = "") -> SequencePat
     filename = nuke_frame_pattern(value.pattern, value.padding)
     path = f"{_resolve_macro_dir(value.directory)}/{filename}".replace("\\", "/")
     return SequencePathAndRange(path, value.first, value.last)
+
+
+def _parse_frame(value: int | str | None) -> int:
+    if value is None or value == "":
+        return _DEFAULT_FRAME
+    return int(value)
 
 
 def _warn_if_outside_render_range(
@@ -334,7 +341,7 @@ class NukeScriptNode(SuccessFailureNode):
             Parameter(
                 name="frame_start",
                 type="int",
-                default_value=1001,
+                default_value=_DEFAULT_FRAME,
                 display_name="Frame Start",
                 allow_output=False,
             )
@@ -343,7 +350,7 @@ class NukeScriptNode(SuccessFailureNode):
             Parameter(
                 name="frame_end",
                 type="int",
-                default_value=1001,
+                default_value=_DEFAULT_FRAME,
                 display_name="Frame End",
                 allow_output=False,
             )
@@ -1021,8 +1028,8 @@ class NukeScriptNode(SuccessFailureNode):
         script_path = resolution.path
         installation = self._resolve_installation()
         nuke_exe = self._resolve_nuke_exe()
-        frame_start = int(self.get_parameter_value("frame_start") or 1001)
-        frame_end = int(self.get_parameter_value("frame_end") or 1001)
+        frame_start = _parse_frame(self.get_parameter_value("frame_start"))
+        frame_end = _parse_frame(self.get_parameter_value("frame_end"))
 
         nuke_path_dirs: list[str] = _get_config_value(_NUKE_PATH_SETTING) or []
         env = self._build_env(installation)
