@@ -1152,6 +1152,21 @@ class NukeScriptNode(SuccessFailureNode):
 
         if failure := _headless_failure(result, "Bake failed (exit {code})", 10):
             return NodeMessageResult(success=False, details=failure, altered_workflow_state=False)
+
+        reported_path = result.outputs.get("baked_script")
+        expected_path = manifest.bake_output_path
+        if not reported_path or not self._same_output_path(reported_path, expected_path):
+            return NodeMessageResult(
+                success=False,
+                details=f"Bake failed: Nuke reported a different destination ({reported_path!r}). Expected {expected_path}.",
+                altered_workflow_state=False,
+            )
+        if not self._is_nonempty_file(expected_path):
+            return NodeMessageResult(
+                success=False,
+                details=f"Bake failed: Nuke did not produce a nonempty file at {expected_path}.",
+                altered_workflow_state=False,
+            )
         return NodeMessageResult(
             success=True,
             details=f"Baked copy saved to:\n{baked_path}",
