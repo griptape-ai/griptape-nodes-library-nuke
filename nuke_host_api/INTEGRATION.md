@@ -573,6 +573,7 @@ Parameter descriptor fields:
 | `tooltip` | Help text for the knob. Empty when the author wrote none |
 | `settable` | False means the engine will refuse a value. Build the knob read-only |
 | `hidden` | True when the author hid the parameter in the editor. Still declared, still settable |
+| `multiline` | True when the author marked the parameter multiline in the editor, such as a prompt. Build a multiline text knob. See [Multiline text](#multiline-text) |
 
 `default_value` has the same shape as a value descriptor's `value`, so one parser reads both,
 and sending it back through `NukeSetParameterValuesRequest` resets the knob. It is `null`, or
@@ -607,9 +608,17 @@ widget but leaves the port connectable, and it excludes a hidden parameter group
 workflow shape does not describe at all. Either reports `hidden: false`, so read the field as "the
 author hid this parameter" rather than "the editor shows nothing here".
 
+### Multiline text
+
+`multiline` is the parameter's `multiline` UI option. The editor copies it onto the Start Flow
+parameter it builds when the author drags a connection out of a multiline input, so that parameter
+reports `true`. A Start Flow parameter the author built by hand reports `false` unless they set the
+option themselves. It is a display hint only: it does not change the parameter's `type` or the
+shape of its value.
+
 Every field is always present. A parameter the engine gave no metadata for reports a `null`
-default, `is_list: null`, no choices, `file_format: null`, an empty tooltip, `settable: true`, and `hidden: false` rather than omitting
-keys.
+default, `is_list: null`, no choices, `file_format: null`, an empty tooltip, `settable: true`,
+`hidden: false`, and `multiline: false` rather than omitting keys.
 
 **`type` can be narrower at runtime.** `type` is built from the declared type name, before any
 value exists; a descriptor's `value_type` is built from the value itself. They differ in one
