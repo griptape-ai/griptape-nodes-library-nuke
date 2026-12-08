@@ -1279,9 +1279,12 @@ class TestProcess:
 
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as mock_provider,
-            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as mock_griptape,
+            patch.object(
+                GriptapeNodes,
+                "handle_request",
+                side_effect=_answer_config({"nuke.empty_sidecar_is_error": False}),
+            ),
         ):
-            mock_griptape.ConfigManager.return_value.get_config_value.return_value = None
             provider = mock_provider.return_value
             provider.submit.return_value = "handle-123"
             provider.result.return_value = JobResult(
