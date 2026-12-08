@@ -549,7 +549,7 @@ def script_copy(tmp_path: Path) -> Path:
 
 
 class TestSidecarWarnings:
-    @pytest.mark.parametrize("invalid_sidecar", ["invalid-json", "invalid-knob-schema", "port-name-collision"])
+    @pytest.mark.parametrize("invalid_sidecar", ["invalid-json", "invalid-annotations", "port-name-collision"])
     def test_invalid_sidecar_keeps_existing_ports(self, script_copy: Path, invalid_sidecar: str) -> None:
         sidecar = script_copy.with_suffix(".gt.json")
         shutil.copyfile(FIXTURES / "constant_write.gt.json", sidecar)
@@ -560,8 +560,8 @@ class TestSidecarWarnings:
             sidecar.write_text("{", encoding="utf-8")
         else:
             contents = json.loads(sidecar.read_text(encoding="utf-8"))
-            if invalid_sidecar == "invalid-knob-schema":
-                contents["knob_schema"]["nodes"] = []
+            if invalid_sidecar == "invalid-annotations":
+                contents["annotations"][0]["gt_name"] = []
             else:
                 contents["annotations"][0]["gt_name"] = "Bg_color"
             sidecar.write_text(json.dumps(contents), encoding="utf-8")
@@ -571,6 +571,26 @@ class TestSidecarWarnings:
         node.remove_parameter_element_by_name.assert_not_called()
         assert "constantoutput" in node._dynamic_param_names
         assert "Open in Nuke" in node._annotation_warning.value
+
+    def test_refresh_uses_annotations_and_fallback_types_when_the_knob_cache_is_malformed(
+        self, script_copy: Path
+    ) -> None:
+        sidecar = script_copy.with_suffix(".gt.json")
+        contents = json.loads((FIXTURES / "constant_write.gt.json").read_text(encoding="utf-8"))
+        contents["knob_schema"]["nodes"] = []
+        contents["annotations"][1]["gt_expose"].append({"knob": "Bg.xpos", "type": "Int_Knob"})
+        sidecar.write_text(json.dumps(contents), encoding="utf-8")
+        node = _make_node()
+
+        error = node._refresh_dynamic_ports(str(script_copy))
+
+        assert error is None
+        assert {param.name: param.type for param in node.parameters} == {
+            "constantoutput": "ImageArtifact",
+            "Bg_color": "str",
+            "Bg_xpos": "int",
+        }
+        assert node._annotation_warning.hide
 
     @pytest.mark.parametrize("sidecar_state", ["missing", "empty", "knob-only"])
     def test_warns_when_no_inputs_or_outputs_are_annotated(self, script_copy: Path, sidecar_state: str) -> None:
@@ -1122,6 +1142,35 @@ class TestRenderOutcomes:
 
 
 class TestRenderPreflight:
+    @pytest.mark.parametrize("action", ["render", "bake"])
+    def test_knob_cache_fallback_requires_refresh_if_it_changes_a_saved_control_type(
+        self, render_node: Any, script_copy: Path, action: str
+    ) -> None:
+        sidecar = script_copy.with_suffix(".gt.json")
+        shutil.copyfile(FIXTURES / "constant_write.gt.json", sidecar)
+        render_node._refresh_dynamic_ports(str(script_copy))
+        control = next(param for param in render_node.parameters if param.name == "Bg_color")
+        assert control.type == "float"
+        contents = json.loads(sidecar.read_text(encoding="utf-8"))
+        contents["knob_schema"]["nodes"] = []
+        sidecar.write_text(json.dumps(contents), encoding="utf-8")
+
+        with patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider:
+            if action == "render":
+                render_node.process()
+                status = render_node._set_status_results.call_args.kwargs
+                assert status["was_successful"] is False
+                details = status["result_details"]
+            else:
+                result = render_node._save_baked_copy(MagicMock(), MagicMock())
+                assert not result.success
+                details = result.details
+
+        provider.assert_not_called()
+        assert "do not match the node's ports and controls" in details
+        assert "Refresh UI" in details
+        assert control in render_node.parameters and control.type == "float"
+
     @pytest.mark.parametrize("edit", ["rename", "change-role", "change-type", "remove"])
     def test_changed_sidecar_requires_refresh_before_launch(
         self, render_node: Any, script_copy: Path, edit: str

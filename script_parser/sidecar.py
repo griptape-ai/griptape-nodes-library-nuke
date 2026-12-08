@@ -184,25 +184,19 @@ def read_sidecar_snapshot(sidecar_path: str, script_path: str) -> SidecarSnapsho
                     )
                 )
 
-    try:
-        knob_schema = _knob_schema_nodes(data)
-    except ValueError as exc:
-        raise ValueError(f"Invalid knob schema in sidecar: {sidecar_path}") from exc
-    return SidecarSnapshot(annotations, expose_knobs, is_stale, knob_schema)
+    return SidecarSnapshot(annotations, expose_knobs, is_stale, _knob_schema_nodes(data))
 
 
 def _knob_schema_nodes(data: dict) -> dict[str, dict] | None:
     section = data.get("knob_schema")
-    if section is None:
-        return None
     if not isinstance(section, dict) or not isinstance(nodes := section.get("nodes"), dict):
-        raise ValueError("Expected a node mapping")
+        return None
     for node in nodes.values():
         if not isinstance(node, dict) or not isinstance(knobs := node.get("knobs", {}), dict):
-            raise ValueError("Expected a knob mapping")
+            return None
         for knob in knobs.values():
             if not isinstance(knob, dict) or not isinstance(knob.get("type", ""), str):
-                raise ValueError("Expected knob metadata with a string type")
+                return None
     return nodes
 
 
@@ -247,15 +241,10 @@ def write_knob_schema(
 
 
 def read_knob_schema(sidecar_path: str) -> dict[str, dict] | None:
-    """Return the nodes dict from knob_schema, or None if absent or sidecar missing."""
+    """Return the nodes dict from a usable knob schema, or None."""
     try:
         with open(sidecar_path, encoding="utf-8") as f:
             data = json.load(f)
     except (FileNotFoundError, OSError, json.JSONDecodeError):
         return None
-    if not isinstance(data, dict):
-        return None
-    try:
-        return _knob_schema_nodes(data)
-    except ValueError:
-        return None
+    return _knob_schema_nodes(data) if isinstance(data, dict) else None
