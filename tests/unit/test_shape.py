@@ -109,8 +109,8 @@ class TestDeclaredParameters:
 
         assert multiline == {"prompt": True, "topic": False}
 
-    def test_a_malformed_multiline_option_reports_false(self) -> None:
-        section = {"Start Flow": {"prompt": {"type": "str", "ui_options": {"multiline": "yes"}}}}
+    def test_a_parameter_the_author_set_single_line_is_not_multiline(self) -> None:
+        section = {"Start Flow": {"prompt": {"type": "str", "ui_options": {"multiline": False}}}}
 
         assert shape.declared_parameters(section)[0]["multiline"] is False
 

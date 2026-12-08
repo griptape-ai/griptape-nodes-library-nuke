@@ -101,7 +101,7 @@ def _declared_parameter(node_name: str, parameter_name: str, parameter: dict) ->
         "settable": bool(parameter.get("settable", True)),
         # `hide_property` leaves a connectable port, which a knob cannot represent.
         "hidden": bool(ui_options.get("hide", False)),
-        "multiline": ui_options.get("multiline") is True,
+        "multiline": bool(ui_options.get("multiline", False)),
     }
 
 
