@@ -29,7 +29,7 @@ from griptape_nodes.exe_types.node_types import NodeDependencies, SuccessFailure
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.exe_types.variable_resolver import VariableResolver
-from griptape_nodes.files.file import File
+from griptape_nodes.files.file import File, FileLoadError, FileWriteError
 from griptape_nodes.files.path_utils import normalize_path_for_platform
 from griptape_nodes.files.project_file import ProjectFileDestination
 from griptape_nodes.retained_mode.events.config_events import GetConfigValueRequest, GetConfigValueResultSuccess
@@ -1148,7 +1148,10 @@ class NukeScriptNode(SuccessFailureNode):
                     raise _RenderPublicationError(f"Could not scan published Nuke sequence {destination}")
                 published[name] = output
             elif self._is_nonempty_file(spec.path):
-                published[name] = _path_to_artifact(spec.type, spec.path)
+                try:
+                    published[name] = _path_to_artifact(spec.type, spec.path)
+                except (FileLoadError, FileWriteError) as exc:
+                    raise _RenderPublicationError(f"Could not publish Nuke output {name!r}: {exc}") from exc
         for name, value in published.items():
             self.parameter_output_values[name] = value
         return set(published)

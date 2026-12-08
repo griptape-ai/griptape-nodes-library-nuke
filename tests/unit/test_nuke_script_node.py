@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from griptape_nodes.common.sequences.models import MissingItemPolicy, Sequence, SequenceEntry
 from griptape_nodes.exe_types.core_types import ParameterMessage
+from griptape_nodes.files.file import FileLoadError, FileWriteError
 from griptape_nodes.retained_mode.events.config_events import (
     GetConfigValueRequest,
     GetConfigValueResultFailure,
@@ -913,6 +914,63 @@ class TestRenderOutcomes:
         else:
             publish.assert_not_called()
             render_node._handle_failure_exception.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("error", "reason", "detail"),
+        [
+            pytest.param(FileLoadError, FileIOFailureReason.PERMISSION_DENIED, "read denied", id="read"),
+            pytest.param(FileWriteError, FileIOFailureReason.DISK_FULL, "disk full", id="write"),
+        ],
+    )
+    def test_single_file_publication_error_updates_status_and_routes_to_failed(
+        self,
+        render_node: Any,
+        script_copy: Path,
+        error: type[FileLoadError] | type[FileWriteError],
+        reason: FileIOFailureReason,
+        detail: str,
+    ) -> None:
+        # Given Nuke rendered a file and the artist connected Failed.
+        write_sidecar(
+            str(script_copy.with_suffix(".gt.json")),
+            str(script_copy),
+            [GriptapeAnnotation("Write1", "output", "beauty", "ImageArtifact")],
+        )
+        render_node._refresh_dynamic_ports(str(script_copy))
+        rendered = script_copy.with_name("beauty.png")
+        rendered.write_bytes(b"rendered")
+        render_node._write_scratch_file.return_value = rendered.as_posix()
+        render_node._handle_failure_exception = type(render_node)._handle_failure_exception.__get__(render_node)
+        render_node.failure_output = MagicMock()
+        render_node._has_outgoing_connections = MagicMock(return_value=True)
+        answer_config = _answer_config({})
+
+        def handle_request(request: object) -> object:
+            if isinstance(request, DeleteFileRequest):
+                rendered.unlink()
+                return _deleted_file(request)
+            return answer_config(request)
+
+        # When Griptape cannot publish the rendered file.
+        with (
+            patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+            patch("nuke_nodes.nuke_script_node.ProjectFileDestination"),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+            patch("nuke_nodes.nuke_script_node._path_to_artifact", side_effect=error(reason, detail)),
+        ):
+            engine.handle_request.side_effect = handle_request
+            provider.return_value.result.return_value = JobResult(
+                "handle", JobStatus.SUCCEEDED, 0, outputs={"beauty": rendered.as_posix()}
+            )
+            render_node.process()
+
+        # Then Status reports the cause and the existing Failed path handles it.
+        render_node._set_status_results.assert_called_once_with(
+            was_successful=False, result_details=f"FAILURE: Could not publish Nuke output 'beauty': {detail}"
+        )
+        render_node._has_outgoing_connections.assert_called_once_with(render_node.failure_output)
+        render_node.parameter_output_values.__setitem__.assert_not_called()
+        assert not rendered.exists()
 
     @pytest.mark.parametrize("scenario", ["incomplete", "nuke-failed", "complete", "publication-failed"])
     def test_sequence_publication_uses_current_run_and_preserves_other_frames(
