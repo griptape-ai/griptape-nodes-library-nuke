@@ -1,17 +1,25 @@
 from __future__ import annotations
 
-import itertools
+import asyncio
+import errno
 import json
 import os
+import runpy
+import subprocess
+import sys
+from contextlib import contextmanager
+from io import StringIO
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from execution.direct import DirectSubprocessProvider
-from execution.installations import resolve_headless_launch
+from execution.direct import DirectSubprocessProvider, NukeLaunchError
+from execution.installations import LaunchMode, NukeInstallation, resolve_headless_launch
 from execution.provider import JobStatus
-from nuke_runner.manifest import JobManifest
+from nuke_runner.manifest import JobManifest, ManifestOutput
+
+_LICENSE_SERVER = "4101@licence.example"
 
 
 def _make_manifest() -> JobManifest:
@@ -32,12 +40,13 @@ def provider(nuke_executable: Path) -> DirectSubprocessProvider:
     return DirectSubprocessProvider(launch, env={})
 
 
-def _mock_process(poll_return: int | None = None, communicate_stdout: str = "") -> MagicMock:
+def _mock_process(poll_return: int | None = None) -> MagicMock:
     proc = MagicMock()
     proc.poll.return_value = poll_return
-    proc.communicate.return_value = (communicate_stdout, "")
-    proc.returncode = poll_return if poll_return is not None else 0
-    proc.stderr = iter([])
+    proc.returncode = poll_return
+    proc.wait.return_value = poll_return if poll_return is not None else 0
+    proc.stdout = StringIO()
+    proc.stderr = StringIO()
     return proc
 
 
@@ -67,11 +76,11 @@ def test_submit_passes_environment_without_serialising_it_and_keeps_the_license_
     nuke_executable: Path,
 ) -> None:
     launch = resolve_headless_launch(str(nuke_executable), "runner.py", None)
-    env = {"foundry_LICENSE": "4101@licence.example", "OCIO": "/ocio/config"}
+    env = {"foundry_LICENSE": _LICENSE_SERVER, "OCIO": "/ocio/config"}
     provider = DirectSubprocessProvider(launch, env=env)
     process = _mock_process(poll_return=2)
-    diagnostic = "Licence lookup failed for 4101@licence.example"
-    process.communicate.return_value = ("", diagnostic)
+    diagnostic = f"Licence lookup failed for {_LICENSE_SERVER}"
+    process.stderr = StringIO(diagnostic)
     with patch("execution.direct.subprocess.Popen", return_value=process) as start:
         handle = provider.submit(_make_manifest())
     argv = start.call_args.args[0]
@@ -81,6 +90,57 @@ def test_submit_passes_environment_without_serialising_it_and_keeps_the_license_
     assert start.call_args.kwargs["env"] == env
     assert "env" not in payload
     assert result.log == [diagnostic]
+
+
+@pytest.mark.parametrize("gui", [False, True], ids=["headless", "gui"])
+def test_launcher_errors_keep_the_license_server_and_original_error(nuke_executable: Path, gui: bool) -> None:
+    env = {"foundry_LICENSE": _LICENSE_SERVER}
+    launch = resolve_headless_launch(str(nuke_executable), "runner.py", None)
+    provider = DirectSubprocessProvider(launch, env=env)
+
+    def start() -> None:
+        if gui:
+            provider.launch_gui([str(nuke_executable)], env)
+        else:
+            provider.submit(_make_manifest())
+
+    launch_error = OSError(f"Could not use {_LICENSE_SERVER}")
+    with patch("execution.direct.subprocess.Popen", side_effect=launch_error):
+        with pytest.raises(NukeLaunchError) as error:
+            start()
+
+    assert str(launch_error) in str(error.value)
+    assert error.value.__cause__ is launch_error
+
+
+def test_streamed_stderr_keeps_the_license_server(nuke_executable: Path) -> None:
+    launch = resolve_headless_launch(str(nuke_executable), "runner.py", None)
+    provider = DirectSubprocessProvider(launch, env={"foundry_LICENSE": _LICENSE_SERVER})
+    process = _mock_process(poll_return=2)
+    diagnostic = f"Licence lookup failed for {_LICENSE_SERVER}"
+    process.stderr = StringIO(f"{diagnostic}\n")
+    with patch("execution.direct.subprocess.Popen", return_value=process):
+        handle = provider.submit(_make_manifest())
+
+    logs = list(provider.stream_logs(handle))
+    provider.cancel(handle)
+
+    assert logs == [diagnostic]
+
+
+def test_completion_diagnostic_keeps_the_license_server(nuke_executable: Path) -> None:
+    launch = resolve_headless_launch(str(nuke_executable), "runner.py", None)
+    provider = DirectSubprocessProvider(launch, env={"foundry_LICENSE": _LICENSE_SERVER})
+    with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=0)) as start:
+        handle = provider.submit(_make_manifest())
+    Path(start.call_args.args[0][-1]).touch()
+    manifest_error = OSError(f"No response from {_LICENSE_SERVER}")
+
+    with patch("execution.direct.json.load", side_effect=manifest_error):
+        result = provider.result(handle)
+
+    assert result.status is JobStatus.FAILED
+    assert result.completion_error == f"Could not read Nuke runner output manifest: {manifest_error}"
 
 
 def test_submit_returns_unique_handles_per_call(provider: DirectSubprocessProvider) -> None:
@@ -96,32 +156,219 @@ def test_status_returns_running_while_process_active(provider: DirectSubprocessP
     assert provider.status(handle) == JobStatus.RUNNING
 
 
-def test_status_returns_succeeded_on_zero_exit_code(provider: DirectSubprocessProvider) -> None:
-    with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=0)):
+def test_explicit_empty_output_manifest_confirms_runner_completion(provider: DirectSubprocessProvider) -> None:
+    with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=0)) as launch:
         handle = provider.submit(_make_manifest())
-    assert provider.status(handle) == JobStatus.SUCCEEDED
+    Path(launch.call_args.args[0][-1]).write_text('{"succeeded": true, "outputs": {}}', encoding="utf-8")
+
+    status = provider.status(handle)
+    result = provider.result(handle)
+
+    assert status is JobStatus.SUCCEEDED
+    assert result.status is JobStatus.SUCCEEDED
+    assert result.outputs == {}
+    assert result.completion_error is None
 
 
-def test_status_returns_failed_on_nonzero_exit_code(provider: DirectSubprocessProvider) -> None:
-    with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=1)):
+@pytest.mark.parametrize(
+    ("manifest_text", "diagnostic"),
+    [
+        pytest.param(None, "did not write", id="missing"),
+        pytest.param('{"outputs":', "invalid", id="malformed-json"),
+        pytest.param("[]", "succeeded", id="wrong-top-level-type"),
+        pytest.param('{"succeeded": true}', "outputs", id="missing-outputs"),
+        pytest.param('{"succeeded": true, "outputs": []}', "outputs", id="wrong-outputs-type"),
+        pytest.param('{"succeeded": true, "outputs": {"image": 1}}', "string", id="wrong-output-path-type"),
+        pytest.param('{"outputs": {}}', "succeeded", id="missing-outcome"),
+        pytest.param('{"succeeded": 1, "outputs": {}}', "succeeded", id="nonboolean-outcome"),
+    ],
+)
+def test_zero_exit_without_valid_completion_fails_and_cleans_up(
+    provider: DirectSubprocessProvider, manifest_text: str | None, diagnostic: str
+) -> None:
+    with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=0)) as launch:
         handle = provider.submit(_make_manifest())
-    assert provider.status(handle) == JobStatus.FAILED
+    input_path, output_path = (Path(path) for path in launch.call_args.args[0][4::2])
+    if manifest_text is not None:
+        output_path.write_text(manifest_text, encoding="utf-8")
+
+    status = provider.status(handle)
+    result = provider.result(handle)
+
+    assert status is JobStatus.FAILED
+    assert result.status is JobStatus.FAILED
+    assert result.return_code == 0
+    assert result.completion_error is not None and diagnostic in result.completion_error
+    assert not input_path.exists()
+    assert not output_path.exists()
+    with pytest.raises(KeyError):
+        provider.status(handle)
+
+
+def test_wrapper_zero_exit_cannot_hide_runner_failure(provider: DirectSubprocessProvider) -> None:
+    process = _mock_process(poll_return=0)
+    manifest = JobManifest(
+        script="/path/to/comp.nk",
+        outputs={
+            "beauty": ManifestOutput("/tmp/beauty.png", "Write1"),
+            "matte": ManifestOutput("/tmp/matte.png", "Write2"),
+        },
+    )
+    with patch("execution.direct.subprocess.Popen", return_value=process) as launch:
+        handle = provider.submit(manifest)
+    runner = Path(__file__).resolve().parents[2] / "nuke_runner" / "runner.py"
+    nuke = MagicMock()
+    nuke.execute.side_effect = [None, RuntimeError("Write failed")]
+    with (
+        patch.object(sys, "argv", [str(runner), *launch.call_args.args[0][3:]]),
+        patch.object(sys, "path", sys.path.copy()),
+        patch.dict(sys.modules, {"nuke": nuke}),
+    ):
+        with pytest.raises(SystemExit) as runner_exit:
+            runpy.run_path(str(runner), run_name="__main__")
+    completion = json.loads(Path(launch.call_args.args[0][-1]).read_text(encoding="utf-8"))
+    assert runner_exit.value.code == 1
+    assert nuke.execute.call_args_list == [call("Write1", 1001, 1001), call("Write2", 1001, 1001)]
+    assert completion == {"succeeded": False, "outputs": {}}
+
+    status = provider.status(handle)
+    result = provider.result(handle)
+
+    assert status is JobStatus.FAILED
+    assert result.status is JobStatus.FAILED
+    assert result.return_code == 0
+    assert result.completion_error == "Nuke runner reported failure."
+    assert result.outputs == {}
+
+
+@pytest.mark.parametrize(
+    ("completion", "expected_status"),
+    [
+        pytest.param('{"succeeded": true, "outputs": {}}', JobStatus.SUCCEEDED, id="success"),
+        pytest.param("{", JobStatus.FAILED, id="invalid"),
+    ],
+)
+def test_terminal_polls_and_result_read_the_manifest_once(
+    provider: DirectSubprocessProvider, completion: str, expected_status: JobStatus
+) -> None:
+    with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=0)) as launch:
+        handle = provider.submit(_make_manifest())
+    Path(launch.call_args.args[0][-1]).write_text(completion, encoding="utf-8")
+
+    with patch("execution.direct.json.load", wraps=json.load) as read_manifest:
+        first_status = provider.status(handle)
+        second_status = provider.status(handle)
+        result = provider.result(handle)
+
+    assert first_status is second_status is result.status is expected_status
+    read_manifest.assert_called_once()
+
+
+@pytest.mark.parametrize("error_type", [OSError, asyncio.CancelledError])
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_collection_failure_stops_the_child_before_removing_manifests(
+    provider: DirectSubprocessProvider, error_type: type[BaseException], stream: str
+) -> None:
+    process = _mock_process()
+    broken_pipe = MagicMock(spec=StringIO)
+    broken_pipe.readline.side_effect = error_type
+    setattr(process, stream, broken_pipe)
+    with patch("execution.direct.subprocess.Popen", return_value=process) as launch:
+        handle = provider.submit(_make_manifest())
+    manifest, output_manifest = (Path(path) for path in launch.call_args.args[0][4::2])
+    output_manifest.touch()
+
+    def wait(*, timeout: float) -> int:
+        assert timeout > 0
+        assert manifest.is_file()
+        assert output_manifest.is_file()
+        process.returncode = -1
+        return -1
+
+    process.wait.side_effect = wait
+    with pytest.raises(error_type):
+        provider.result(handle)
+
+    process.terminate.assert_called_once()
+    process.wait.assert_called_once()
+    assert not manifest.exists()
+    assert not output_manifest.exists()
+    with pytest.raises(KeyError):
+        provider.status(handle)
+
+
+def test_submit_uses_replacement_for_undecodable_subprocess_logs(provider: DirectSubprocessProvider) -> None:
+    with patch("execution.direct.subprocess.Popen", return_value=_mock_process()) as launch:
+        handle = provider.submit(_make_manifest())
+    provider.result(handle)
+
+    assert launch.call_args.kwargs["text"] is True
+    assert launch.call_args.kwargs["errors"] == "replace"
+
+
+def test_output_manifest_directory_does_not_mask_completion_failure(provider: DirectSubprocessProvider) -> None:
+    with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=0)) as launch:
+        handle = provider.submit(_make_manifest())
+    input_path, output_path = (Path(path) for path in launch.call_args.args[0][4::2])
+    output_path.mkdir()
+
+    result = provider.result(handle)
+
+    assert result.status is JobStatus.FAILED
+    assert result.completion_error is not None and "Could not read" in result.completion_error
+    assert not input_path.exists()
+    assert output_path.is_dir()
+    with pytest.raises(KeyError):
+        provider.status(handle)
+
+
+@pytest.mark.parametrize("manifest_text", [None, "{"], ids=["missing", "invalid"])
+def test_nonzero_exit_preserves_exit_code_and_stderr(
+    provider: DirectSubprocessProvider, manifest_text: str | None
+) -> None:
+    process = _mock_process(poll_return=2)
+    process.stderr = StringIO("Nuke could not render")
+    with patch("execution.direct.subprocess.Popen", return_value=process) as launch:
+        handle = provider.submit(_make_manifest())
+    input_path, output_path = (Path(path) for path in launch.call_args.args[0][4::2])
+    if manifest_text is not None:
+        output_path.write_text(manifest_text, encoding="utf-8")
+
+    status = provider.status(handle)
+    result = provider.result(handle)
+
+    assert status is JobStatus.FAILED
+    assert result.status is JobStatus.FAILED
+    assert result.return_code == 2
+    assert result.log == ["Nuke could not render"]
+    assert result.completion_error is None
+    assert not input_path.exists()
+    assert not output_path.exists()
 
 
 def test_cancel_kills_process_if_sigterm_not_honoured(provider: DirectSubprocessProvider) -> None:
     proc = _mock_process()
-    proc.poll.return_value = None  # never exits on its own
-
-    with patch("execution.direct.subprocess.Popen", return_value=proc):
+    proc.returncode = None
+    with patch("execution.direct.subprocess.Popen", return_value=proc) as launch:
         handle = provider.submit(_make_manifest())
+    input_path, output_path = (Path(path) for path in launch.call_args.args[0][4::2])
+    output_path.touch()
 
-    with patch("execution.direct.time.monotonic", side_effect=itertools.chain([0.0], itertools.repeat(100.0))):
-        with patch("execution.direct.time.sleep"):
-            provider.cancel(handle)
+    def wait(timeout: float | None = None) -> int:
+        assert input_path.exists() and output_path.exists()
+        if timeout is not None:
+            assert timeout > 0
+            raise subprocess.TimeoutExpired("Nuke", timeout)
+        proc.returncode = -1
+        return -1
 
-    proc.terminate.assert_called_once()
-    proc.kill.assert_called_once()
-    proc.wait.assert_called_once()
+    proc.wait.side_effect = wait
+    provider.cancel(handle)
+
+    assert proc.mock_calls == [call.poll(), call.terminate(), call.wait(timeout=5), call.kill(), call.wait()]
+    assert not input_path.exists() and not output_path.exists()
+    assert proc.stderr.closed
+    assert handle not in provider._jobs
 
 
 def test_result_parses_output_paths_from_output_manifest_file(provider: DirectSubprocessProvider) -> None:
@@ -131,10 +378,9 @@ def test_result_parses_output_paths_from_output_manifest_file(provider: DirectSu
     with patch("execution.direct.subprocess.Popen", return_value=proc):
         handle = provider.submit(_make_manifest())
 
-    # Write a fake output manifest where the runner would have written it
-    out_manifest_path = provider._output_manifest_paths[handle]
+    out_manifest_path = provider._jobs[handle].output_manifest_path
     with open(out_manifest_path, "w") as f:
-        json.dump({"outputs": {"graded_image": "/tmp/out.png"}}, f)
+        json.dump({"succeeded": True, "outputs": {"graded_image": "/tmp/out.png"}}, f)
 
     result = provider.result(handle)
     assert result.status == JobStatus.SUCCEEDED
@@ -143,17 +389,100 @@ def test_result_parses_output_paths_from_output_manifest_file(provider: DirectSu
 
 
 @pytest.mark.parametrize("return_code", [0, 1])
-def test_result_keeps_stdout_and_stderr(return_code: int, provider: DirectSubprocessProvider) -> None:
-    proc = _mock_process()
-    proc.returncode = return_code
-    proc.communicate.return_value = ("script callback\n", "runner diagnostic\n")
+def test_result_keeps_stdout_and_stderr(provider: DirectSubprocessProvider, return_code: int) -> None:
+    proc = _mock_process(poll_return=return_code)
+    proc.stdout = StringIO("script callback\n")
+    proc.stderr = StringIO("runner diagnostic\n")
     with patch("execution.direct.subprocess.Popen", return_value=proc):
         handle = provider.submit(_make_manifest())
+    if return_code == 0:
+        Path(provider._jobs[handle].output_manifest_path).write_text(
+            json.dumps({"succeeded": True, "outputs": {}}), encoding="utf-8"
+        )
     result = provider.result(handle)
 
     assert result.return_code == return_code
+    assert result.status is (JobStatus.FAILED if return_code else JobStatus.SUCCEEDED)
     assert result.stdout == ["script callback"]
     assert result.log == ["runner diagnostic"]
+    assert result.stderr_diagnostics == ["runner diagnostic"]
+
+
+def test_submit_rechecks_executable_in_prepared_launch(
+    provider: DirectSubprocessProvider, nuke_executable: Path
+) -> None:
+    launch = resolve_headless_launch(str(nuke_executable), "/opt/runner.py", None)
+    launch.validate()
+    nuke_executable.unlink()
+
+    with patch("execution.direct.subprocess.Popen") as start_process:
+        with pytest.raises(NukeLaunchError, match="Nuke executable not found"):
+            provider.submit(_make_manifest())
+
+    start_process.assert_not_called()
+    assert list(nuke_executable.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("error_number", [errno.ENOENT, errno.EACCES], ids=["missing", "permission-denied"])
+def test_failed_submission_leaves_no_manifests_or_registered_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int
+) -> None:
+    monkeypatch.setattr("execution.direct.tempfile.tempdir", str(tmp_path))
+    installation = NukeInstallation("Studio", "", launch_mode=LaunchMode.REZ)
+    launch = resolve_headless_launch("", "runner.py", installation)
+    provider = DirectSubprocessProvider(launch, env={})
+    launch_error = OSError(error_number, os.strerror(error_number))
+    with patch("execution.direct.subprocess.Popen", side_effect=launch_error):
+        with pytest.raises(OSError, match="rez-env") as raised:
+            provider.submit(_make_manifest())
+
+    assert os.strerror(error_number) in str(raised.value)
+    assert list(tmp_path.iterdir()) == []
+    assert not provider._jobs
+
+
+@pytest.mark.parametrize("stage", ["create", "write"])
+def test_manifest_setup_failure_leaves_no_tempfiles_or_registered_job(
+    provider: DirectSubprocessProvider, tmp_path: Path, nuke_executable: Path, stage: str
+) -> None:
+    from tempfile import NamedTemporaryFile
+
+    @contextmanager
+    def fail_setup(**kwargs):
+        error = OSError(errno.ENOSPC, "temporary filesystem full")
+        if stage == "create":
+            raise error
+        with NamedTemporaryFile(**kwargs) as manifest:
+            write = manifest.write
+
+            def fail_write(payload: str) -> None:
+                write(payload[:5])
+                raise error
+
+            with patch.object(manifest, "write", side_effect=fail_write):
+                yield manifest
+
+    with (
+        patch("execution.direct.tempfile.NamedTemporaryFile", side_effect=fail_setup),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        with pytest.raises(NukeLaunchError, match="Could not write Nuke job manifest.*temporary filesystem full"):
+            provider.submit(_make_manifest())
+
+    launch.assert_not_called()
+    assert set(tmp_path.iterdir()) == {nuke_executable}
+    assert not provider._jobs
+
+
+def test_cancelled_submission_leaves_no_manifests_or_registered_job(
+    provider: DirectSubprocessProvider, tmp_path: Path, nuke_executable: Path
+) -> None:
+    with patch("execution.direct.subprocess.Popen", side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            provider.submit(_make_manifest())
+
+    assert set(tmp_path.iterdir()) == {nuke_executable}
+    assert not provider._jobs
 
 
 def test_result_cleans_up_manifest_tempfiles(provider: DirectSubprocessProvider) -> None:
@@ -163,13 +492,13 @@ def test_result_cleans_up_manifest_tempfiles(provider: DirectSubprocessProvider)
     with patch("execution.direct.subprocess.Popen", return_value=proc):
         handle = provider.submit(_make_manifest())
 
-    manifest_path = provider._manifest_paths[handle]
-    out_manifest_path = provider._output_manifest_paths[handle]
+    manifest_path = provider._jobs[handle].manifest_path
+    out_manifest_path = provider._jobs[handle].output_manifest_path
     assert os.path.exists(manifest_path)
 
     # Create the output manifest so the cleanup assertion is non-trivial.
     with open(out_manifest_path, "w") as f:
-        json.dump({"outputs": {}}, f)
+        json.dump({"succeeded": True, "outputs": {}}, f)
     assert os.path.exists(out_manifest_path)
 
     provider.result(handle)

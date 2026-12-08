@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import tempfile
-import time
 import uuid
+from collections import deque
 from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from typing import IO, TYPE_CHECKING
 
 from execution.provider import JobResult, JobStatus
 
@@ -16,6 +19,9 @@ if TYPE_CHECKING:
     from nuke_runner.manifest import JobManifest
 
 _CANCEL_GRACE_SECONDS = 5
+_MAX_DIAGNOSTIC_LINES = 100
+_MAX_LOG_LINE_LENGTH = 1024
+_STDERR_TAIL_LINES = 20
 
 # Inherited Qt plugins and Python settings can load extensions built for the engine's ABI
 # into Nuke's bundled interpreter. Explicit overrides can reinstate these variables.
@@ -28,90 +34,235 @@ def sanitize_nuke_launch_env(base_env: Mapping[str, str], overrides: Mapping[str
     return {**{key: value for key, value in base_env.items() if key not in _STRIPPED_ENV_VARS}, **overrides}
 
 
+class NukeLaunchError(OSError):
+    """A Nuke job could not be prepared or started."""
+
+
+class _OutputManifestError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class _Completion:
+    status: JobStatus
+    outputs: dict[str, str]
+    error: str | None = None
+
+
+@dataclass
+class _Job:
+    process: subprocess.Popen[str]
+    manifest_path: str
+    output_manifest_path: str
+    is_bake: bool
+    completion: _Completion | None = None
+
+
+def _delete_manifests(*paths: str | None) -> None:
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logging.getLogger(__name__).warning("Could not delete Nuke job manifest %r: %s", path, exc)
+
+
+def _read_outputs(job: _Job) -> dict[str, str]:
+    try:
+        with open(job.output_manifest_path, encoding="utf-8") as manifest_file:
+            manifest = json.load(manifest_file)
+    except FileNotFoundError as exc:
+        raise _OutputManifestError("Nuke runner did not write an output manifest.") from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise _OutputManifestError("Nuke runner wrote an invalid output manifest.") from exc
+    except OSError as exc:
+        raise _OutputManifestError(f"Could not read Nuke runner output manifest: {exc}") from exc
+
+    succeeded = manifest.get("succeeded") if isinstance(manifest, dict) else None
+    if not isinstance(manifest, dict) or not isinstance(succeeded, bool):
+        raise _OutputManifestError("Nuke output manifest must contain a boolean 'succeeded' value.")
+    if not succeeded:
+        raise _OutputManifestError("Nuke runner reported failure.")
+    outputs = manifest.get("outputs")
+    if not isinstance(outputs, dict) or any(not isinstance(path, str) for path in outputs.values()):
+        raise _OutputManifestError("Nuke output manifest must contain an 'outputs' object with string paths.")
+    if job.is_bake and not outputs.get("baked_script", "").strip():
+        raise _OutputManifestError("Nuke bake runner did not confirm a saved copy.")
+    return outputs
+
+
+def _completion(job: _Job, return_code: int) -> _Completion:
+    if job.completion is None:
+        if return_code != 0:
+            job.completion = _Completion(JobStatus.FAILED, {})
+        else:
+            try:
+                job.completion = _Completion(JobStatus.SUCCEEDED, _read_outputs(job))
+            except _OutputManifestError as exc:
+                job.completion = _Completion(JobStatus.FAILED, {}, str(exc))
+    return job.completion
+
+
+def _read_log_lines(pipe: IO[str]) -> Iterator[str]:
+    while chunk := pipe.readline(_MAX_LOG_LINE_LENGTH + 1):
+        line = chunk[:_MAX_LOG_LINE_LENGTH].removesuffix("\n")
+        # Keep the diagnostic prefix of long lines and drain the rest in bounded chunks.
+        while len(chunk) > _MAX_LOG_LINE_LENGTH and not chunk.endswith("\n"):
+            chunk = pipe.readline(_MAX_LOG_LINE_LENGTH + 1)
+        if line:
+            yield line
+
+
+@dataclass
+class _CapturedLog:
+    diagnostics: list[str]
+    tail: list[str]
+    line_count: int
+
+
+def _capture_log(pipe: IO[str], *, stderr: bool = False) -> _CapturedLog:
+    errors: deque[str] = deque(maxlen=_MAX_DIAGNOSTIC_LINES)
+    warnings: deque[str] = deque(maxlen=_MAX_DIAGNOSTIC_LINES)
+    regular: deque[str] = deque(maxlen=_MAX_DIAGNOSTIC_LINES)
+    tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
+    count = 0
+    for line in _read_log_lines(pipe):
+        count += 1
+        if stderr:
+            tail.append(line)
+        if stderr and line.startswith(("ERROR:", "FATAL:")):
+            errors.append(line)
+        elif stderr and line.startswith("WARNING:"):
+            warnings.append(line)
+        else:
+            regular.append(line)
+
+    diagnostics: list[str] = []
+    for lines in (errors, warnings, regular):
+        remaining = _MAX_DIAGNOSTIC_LINES - len(diagnostics)
+        if not remaining:
+            break
+        diagnostics.extend(list(lines)[-remaining:])
+    return _CapturedLog(diagnostics, list(tail), count)
+
+
 class DirectSubprocessProvider:
     """Runs Nuke as a direct child process. Default provider for local dev."""
 
     def __init__(self, launch: HeadlessLaunch, *, env: Mapping[str, str]) -> None:
         self._launch = launch
         self._env = dict(env)
-        self._processes: dict[str, subprocess.Popen[str]] = {}
-        self._manifest_paths: dict[str, str] = {}
-        self._output_manifest_paths: dict[str, str] = {}
+        self._jobs: dict[str, _Job] = {}
 
     @staticmethod
     def launch_gui(cmd: list[str], env: dict[str, str]) -> None:
-        subprocess.Popen(cmd, env=env)  # noqa: S603
+        try:
+            subprocess.Popen(cmd, env=env)  # noqa: S603
+        except OSError as exc:
+            raise NukeLaunchError(str(exc)) from exc
 
     def submit(self, manifest: JobManifest) -> str:
-        self._launch.validate()
         handle = str(uuid.uuid4())
-        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8")
-        tmp.write(manifest.to_json())
-        tmp.close()
-        self._manifest_paths[handle] = tmp.name
-        out_manifest = tmp.name + ".out.json"
-        self._output_manifest_paths[handle] = out_manifest
-        process = subprocess.Popen(
-            self._launch.command(tmp.name, out_manifest),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=self._env,
-        )
-        self._processes[handle] = process
+        manifest_path = output_manifest_path = None
+        try:
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tmp:
+                    manifest_path = tmp.name
+                    tmp.write(manifest.to_json())
+            except OSError as exc:
+                raise NukeLaunchError(f"Could not write Nuke job manifest: {exc}") from exc
+            output_manifest_path = manifest_path + ".out.json"
+            command = self._launch.command(manifest_path, output_manifest_path)
+            try:
+                self._launch.validate()
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    env=self._env,
+                )
+            except OSError as exc:
+                raise NukeLaunchError(f"Could not start Nuke launcher {command[0]!r}: {exc}") from exc
+            self._jobs[handle] = _Job(process, manifest_path, output_manifest_path, bool(manifest.bake_output_path))
+        finally:
+            if handle not in self._jobs:
+                _delete_manifests(manifest_path, output_manifest_path)
         return handle
 
     def status(self, handle: str) -> JobStatus:
-        code = self._processes[handle].poll()
-        if code is None:
-            return JobStatus.RUNNING
-        return JobStatus.SUCCEEDED if code == 0 else JobStatus.FAILED
+        job = self._jobs[handle]
+        code = job.process.poll()
+        return JobStatus.RUNNING if code is None else _completion(job, code).status
 
     def stream_logs(self, handle: str) -> Iterator[str]:
-        # Mutually exclusive with result(): both consume stderr. Do not call result()
-        # after streaming — the log field on the returned JobResult will be empty.
-        process = self._processes[handle]
-        assert process.stderr is not None
-        for line in process.stderr:
-            yield line.rstrip("\n")
+        # Streaming consumes stderr, so result() can only include unread lines.
+        stderr = self._jobs[handle].process.stderr
+        assert stderr is not None
+        yield from _read_log_lines(stderr)
 
     def _cleanup(self, handle: str) -> None:
-        for paths in (self._manifest_paths, self._output_manifest_paths):
-            p = paths.pop(handle, None)
-            if p and os.path.exists(p):
-                os.unlink(p)
-        self._processes.pop(handle, None)
+        job = self._jobs.pop(handle)
+        try:
+            for pipe in (job.process.stdout, job.process.stderr):
+                if pipe is None:
+                    continue
+                try:
+                    pipe.close()
+                except OSError as exc:
+                    logging.getLogger(__name__).warning("Could not close Nuke log pipe: %s", exc)
+        finally:
+            _delete_manifests(job.manifest_path, job.output_manifest_path)
 
     def cancel(self, handle: str) -> None:
-        process = self._processes[handle]
-        process.terminate()
-        deadline = time.monotonic() + _CANCEL_GRACE_SECONDS
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                break
-            time.sleep(0.1)
-        else:
-            process.kill()
-            process.wait()
-        self._cleanup(handle)
+        process = self._jobs[handle].process
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=_CANCEL_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        finally:
+            if process.returncode is not None:
+                self._cleanup(handle)
 
     def result(self, handle: str) -> JobResult:
-        process = self._processes[handle]
-        stdout_output, stderr_output = process.communicate()
-        return_code = process.returncode
-        status = JobStatus.SUCCEEDED if return_code == 0 else JobStatus.FAILED
-        outputs: dict[str, str] = {}
-        out_manifest_path = self._output_manifest_paths.get(handle, None)
-        if out_manifest_path and os.path.exists(out_manifest_path):
-            with open(out_manifest_path, encoding="utf-8") as f:
-                outputs = json.load(f).get("outputs", {})
-        log = [line for line in (stderr_output or "").splitlines() if line]
-        self._cleanup(handle)
-        return JobResult(
-            handle=handle,
-            status=status,
-            return_code=return_code,
-            outputs=outputs,
-            log=log,
-            stdout=[line for line in (stdout_output or "").splitlines() if line],
-        )
+        job = self._jobs[handle]
+        process = job.process
+        with ThreadPoolExecutor(max_workers=2) as readers:
+            try:
+                assert process.stdout is not None and process.stderr is not None
+                stdout_capture = readers.submit(_capture_log, process.stdout)
+                stderr_capture = readers.submit(_capture_log, process.stderr, stderr=True)
+                finished, _ = wait((stdout_capture, stderr_capture), return_when=FIRST_EXCEPTION)
+                for capture in finished:
+                    capture.result()
+                stdout = stdout_capture.result()
+                stderr = stderr_capture.result()
+                return_code = process.wait()
+                completion = _completion(job, return_code)
+                return JobResult(
+                    handle=handle,
+                    status=completion.status,
+                    return_code=return_code,
+                    outputs=completion.outputs,
+                    log=stderr.tail,
+                    completion_error=completion.error,
+                    stdout=stdout.diagnostics,
+                    stderr_diagnostics=stderr.diagnostics,
+                    omitted_log_lines=stdout.line_count
+                    - len(stdout.diagnostics)
+                    + stderr.line_count
+                    - len(stderr.diagnostics),
+                )
+            finally:
+                if process.returncode is None:
+                    self.cancel(handle)
+                else:
+                    self._cleanup(handle)

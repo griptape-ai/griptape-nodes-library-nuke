@@ -83,7 +83,7 @@ def main() -> None:
     nuke.scriptSaveAs(bake_path_fwd, overwrite=1)
 
     with open(args.output_manifest, "w", encoding="utf-8") as f:
-        json.dump({"outputs": {"baked_script": bake_path_fwd}}, f)
+        json.dump({"succeeded": True, "outputs": {"baked_script": bake_path_fwd}}, f)
     sys.exit(0)
 
 

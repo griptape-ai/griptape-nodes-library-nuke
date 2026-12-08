@@ -50,7 +50,7 @@ from griptape_nodes.traits.file_system_picker import FileSystemPicker
 from griptape_nodes.traits.options import Options
 from griptape_nodes.traits.slider import Slider
 
-from execution.direct import DirectSubprocessProvider, sanitize_nuke_launch_env
+from execution.direct import DirectSubprocessProvider, NukeLaunchError, sanitize_nuke_launch_env
 from execution.installations import (
     HeadlessLaunch,
     NukeInstallation,
@@ -62,7 +62,7 @@ from execution.installations import (
     resolve_headless_launch,
     validate_executable_path,
 )
-from execution.provider import JobResult
+from execution.provider import JobResult, JobStatus
 from nuke_host_api.value_types import nuke_frame_pattern
 from nuke_nodes.script_path import (
     ScriptPathResolution,
@@ -320,6 +320,18 @@ for o in data.get("knob_overrides", []):
 def _start_headless_job(launch: HeadlessLaunch, manifest: JobManifest, *, env: dict[str, str]) -> JobResult:
     provider = DirectSubprocessProvider(launch, env=env)
     return provider.result(provider.submit(manifest))
+
+
+def _headless_failure(result: JobResult, exit_message: str, log_lines: int) -> str | None:
+    if result.status is JobStatus.SUCCEEDED:
+        return None
+    if result.return_code != 0:
+        details = exit_message.format(code=result.return_code)
+    else:
+        details = result.completion_error or "Nuke job failed."
+    if result.log:
+        return f"{details}:\n" + "\n".join(result.log[-log_lines:])
+    return f"{details}:\n(no output)" if result.return_code != 0 else details
 
 
 def _build_open_in_nuke_launch(
@@ -1133,14 +1145,13 @@ class NukeScriptNode(SuccessFailureNode):
             knob_overrides=knob_overrides,
             bake_output_path=str(baked_path),
         )
-        result = _start_headless_job(launch, manifest, env=env)
-        if result.return_code != 0:
-            log_tail = "\n".join(result.log[-10:]) if result.log else "(no output)"
-            return NodeMessageResult(
-                success=False,
-                details=f"Bake failed (exit {result.return_code}):\n{log_tail}",
-                altered_workflow_state=False,
-            )
+        try:
+            result = _start_headless_job(launch, manifest, env=env)
+        except NukeLaunchError as exc:
+            return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
+
+        if failure := _headless_failure(result, "Bake failed (exit {code})", 10):
+            return NodeMessageResult(success=False, details=failure, altered_workflow_state=False)
         return NodeMessageResult(
             success=True,
             details=f"Baked copy saved to:\n{baked_path}",
@@ -1232,10 +1243,6 @@ class NukeScriptNode(SuccessFailureNode):
             self.parameter_output_values[name] = value
         return set(published)
 
-    def _report_render_failure(self, message: str) -> None:
-        self._set_status_results(was_successful=False, result_details=f"FAILURE: {message}")
-        self._handle_failure_exception(RuntimeError(message))
-
     @staticmethod
     def _forward_runner_logs(result: JobResult) -> None:
         # NOTE(DH): Engine workers can omit the node name, so these logs may be missing from the node's Logs panel.
@@ -1245,7 +1252,7 @@ class NukeScriptNode(SuccessFailureNode):
         regular: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
         for line in result.stdout[-_MAX_LOG_EVENTS:]:
             regular.append(f"Nuke: {line[:_MAX_LOG_LINE_LENGTH]}")
-        for line in result.log:
+        for line in result.stderr_diagnostics:
             message = f"Nuke (error): {line[:_MAX_LOG_LINE_LENGTH]}"
             if line.startswith(("ERROR:", "FATAL:")):
                 errors.append(message)
@@ -1254,7 +1261,7 @@ class NukeScriptNode(SuccessFailureNode):
             else:
                 regular.append(message)
 
-        total = len(result.stdout) + len(result.log)
+        total = len(result.stdout) + len(result.stderr_diagnostics) + result.omitted_log_lines
         limit = _MAX_LOG_EVENTS - (total > _MAX_LOG_EVENTS)
         remaining = limit
         selected: list[tuple[int, list[str]]] = []
@@ -1270,6 +1277,10 @@ class NukeScriptNode(SuccessFailureNode):
         if omitted:
             _logger.warning("Omitted %d Nuke log lines.", omitted)
 
+    def _report_render_failure(self, error: Exception) -> None:
+        self._set_status_results(was_successful=False, result_details=f"FAILURE: {error}")
+        self._handle_failure_exception(error)
+
     def process(self) -> None:
         self._clear_execution_status()
         resolution = self._resolve_script_path()
@@ -1278,14 +1289,16 @@ class NukeScriptNode(SuccessFailureNode):
         script_path = resolution.path
         sidecar = self._load_annotations(script_path)
         if error := sidecar.error or self._port_mismatch(script_path, sidecar):
-            self._report_render_failure(error)
+            self._report_render_failure(RuntimeError(error))
             return
 
         empty_sidecar_is_error = _get_config_value("nuke.empty_sidecar_is_error") is not False
         if empty_sidecar_is_error and not sidecar.annotations:
             self._report_render_failure(
-                _NO_ANNOTATIONS_WARNING
-                + " To run the script without inputs or outputs, turn off nuke.empty_sidecar_is_error in Library Settings."
+                RuntimeError(
+                    _NO_ANNOTATIONS_WARNING
+                    + " To run the script without inputs or outputs, turn off nuke.empty_sidecar_is_error in Library Settings."
+                )
             )
             return
 
@@ -1293,7 +1306,7 @@ class NukeScriptNode(SuccessFailureNode):
             target = self._resolve_launch_target()
             launch, env = self._prepare_headless(target, _RUNNER_SCRIPT)
         except (ValueError, OSError, NotImplementedError) as exc:
-            self._report_render_failure(str(exc))
+            self._report_render_failure(exc)
             return
 
         frame_start = _parse_frame(self.get_parameter_value("frame_start"))
@@ -1335,7 +1348,7 @@ class NukeScriptNode(SuccessFailureNode):
                     )
                     if directory.failed():
                         self._report_render_failure(
-                            f"Could not create Nuke output directory: {directory.result_details}"
+                            RuntimeError(f"Could not create Nuke output directory: {directory.result_details}")
                         )
                         return
                     sequence_staging_dirs.append(str(staging_dir))
@@ -1370,15 +1383,22 @@ class NukeScriptNode(SuccessFailureNode):
                 frame_range=[frame_start, frame_end],
                 empty_sidecar_is_error=empty_sidecar_is_error,
             )
-            result = _start_headless_job(launch, manifest, env=env)
+            try:
+                result = _start_headless_job(launch, manifest, env=env)
+            except NukeLaunchError as exc:
+                self._report_render_failure(exc)
+                return
 
             self._forward_runner_logs(result)
-            if result.return_code != 0:
-                message = f"Nuke exited with return code {result.return_code}. See Logs for details."
+            if result.status is JobStatus.FAILED:
+                if result.return_code != 0:
+                    message = f"Nuke exited with return code {result.return_code}. See Logs for details."
+                else:
+                    message = result.completion_error or "Nuke job failed."
                 if result.log:
                     tail = "\n".join(line[-_MAX_LOG_LINE_LENGTH:] for line in result.log[-_FAILURE_LOG_LINES:])
                     message = f"{message}\n{tail}"
-                self._report_render_failure(message)
+                self._report_render_failure(RuntimeError(message))
                 return
 
             if not outputs:
@@ -1390,12 +1410,12 @@ class NukeScriptNode(SuccessFailureNode):
                     result.outputs, outputs, sequence_destinations, frame_start, frame_end
                 )
             except _RenderPublicationError as exc:
-                self._report_render_failure(str(exc))
+                self._report_render_failure(exc)
                 return
             missing = outputs.keys() - published
             if len(missing) == len(outputs):
                 self._report_render_failure(
-                    f"Nuke produced none of the declared outputs: {', '.join(sorted(missing))}."
+                    RuntimeError(f"Nuke produced none of the declared outputs: {', '.join(sorted(missing))}.")
                 )
                 return
 

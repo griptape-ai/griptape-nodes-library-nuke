@@ -28,7 +28,9 @@ def _run_main(manifest: dict, tmp_path: Path) -> dict:
         with pytest.raises(SystemExit) as exc_info:
             main()
     assert exc_info.value.code == 0, f"runner exited non-zero: {output_path.read_text()}"
-    return json.loads(output_path.read_text())
+    completion = json.loads(output_path.read_text())
+    assert completion["succeeded"] is True
+    return completion
 
 
 def _base_manifest(outputs: dict | None = None) -> dict:
@@ -72,7 +74,7 @@ def test_empty_manifest_can_open_script_when_setting_is_disabled(tmp_path: Path)
 
     open_script.assert_called_once_with(manifest["script"])
     execute.assert_not_called()
-    assert rendered == {"outputs": {}}
+    assert rendered == {"succeeded": True, "outputs": {}}
 
 
 def test_input_only_manifest_opens_script_with_default_setting(tmp_path: Path) -> None:
@@ -83,7 +85,7 @@ def test_input_only_manifest_opens_script_with_default_setting(tmp_path: Path) -
 
     open_script.assert_called_once_with(manifest["script"])
     execute.assert_not_called()
-    assert rendered == {"outputs": {}}
+    assert rendered == {"succeeded": True, "outputs": {}}
 
 
 class TestExecuteTypes:
@@ -316,18 +318,46 @@ class TestBakerInputs:
             )
         )
         read_node = _FakeReadNode()
-        _nuke.scriptOpen = MagicMock()
-        _nuke.scriptSaveAs = MagicMock()
-        _nuke.toNode.return_value = read_node
+        baked_path = (tmp_path / "baked.nk").as_posix()
+
+        def save(path: str, *, overwrite: int) -> None:
+            assert (path, overwrite) == (baked_path, 1)
+            assert read_node["file"].user_text == "/plates/bg.####.exr 1001-1048"
+            assert not output_path.exists()
 
         from nuke_runner.baker import main
 
-        with patch("sys.argv", ["baker.py", "--manifest", str(manifest_path), "--output-manifest", str(output_path)]):
+        with (
+            patch("sys.argv", ["baker.py", "--manifest", str(manifest_path), "--output-manifest", str(output_path)]),
+            patch.object(_nuke, "scriptOpen"),
+            patch.object(_nuke, "scriptSaveAs", side_effect=save) as save_script,
+            patch.object(_nuke, "toNode", return_value=read_node),
+        ):
             with pytest.raises(SystemExit) as exc_info:
                 main()
 
         assert exc_info.value.code == 0
-        assert read_node["file"].user_text == "/plates/bg.####.exr 1001-1048"
+        save_script.assert_called_once()
+        completion = json.loads(output_path.read_text(encoding="utf-8"))
+        assert completion == {"succeeded": True, "outputs": {"baked_script": baked_path}}
+
+    def test_failed_save_does_not_confirm_completion(self, tmp_path: Path) -> None:
+        manifest_path = tmp_path / "manifest.json"
+        output_path = tmp_path / "output.json"
+        manifest = {"script": "/fake/comp.nk", "bake_output_path": str(tmp_path / "baked.nk")}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        from nuke_runner.baker import main
+
+        with (
+            patch("sys.argv", ["baker.py", "--manifest", str(manifest_path), "--output-manifest", str(output_path)]),
+            patch.object(_nuke, "scriptOpen"),
+            patch.object(_nuke, "scriptSaveAs", side_effect=RuntimeError("save refused")),
+        ):
+            with pytest.raises(RuntimeError, match="save refused"):
+                main()
+
+        assert not output_path.exists()
 
 
 class TestBakerOutputs:
