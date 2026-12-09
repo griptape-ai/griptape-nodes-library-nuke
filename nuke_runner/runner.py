@@ -31,6 +31,12 @@ _EXECUTE_TYPES = {
 }
 
 
+EMPTY_SIDECAR_ERROR = (
+    "This node has no inputs or outputs. Click Open in Nuke to annotate the script, then click Refresh UI. "
+    "To run the script without inputs or outputs, turn off nuke.empty_sidecar_is_error in Library Settings."
+)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
@@ -44,6 +50,9 @@ def main() -> None:
     try:
         with open(args.manifest, encoding="utf-8") as f:
             manifest = json.load(f)
+
+        if manifest.get("empty_sidecar_is_error", True) and not (manifest.get("inputs") or manifest.get("outputs")):
+            raise ValueError(EMPTY_SIDECAR_ERROR)
 
         script_path = manifest["script"]
         print(f"loading script: {script_path}", file=sys.stderr)

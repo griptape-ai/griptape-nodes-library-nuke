@@ -21,9 +21,9 @@ Each output is saved in the outputs folder of your Griptape Nodes project. With 
 |-----------|---------|---------------------------|
 | ImageArtifact | One image | PNG, whatever file type the Write node was set to. Saved as `image_v001.png` in `outputs/images`. Each run saves a new number. |
 | VideoUrlArtifact | One video | `.mp4`. Saved as `video_v001.mp4` in `outputs/videos`. Each run saves a new number. |
-| Sequence | A frame sequence | PNG frames named `frame_####.png`, with four-digit numbers, in `outputs/images/<node name>/<output name>_v001`. A rerun renders over the same frames. |
+| Sequence | A frame sequence | PNG frames named `frame_####.png`, with four-digit numbers, in `outputs/images/<node name>/<output name>_v001`. A verified rerun replaces the requested frames at the same path and preserves frames outside that range. |
 
-3D geometry is not rendered yet. The Annotator panel lets you mark an output as `ThreeDUrlArtifact`, but the run skips it and the output stays empty. The run does not report this as an error. Do not use it.
+3D geometry is skipped. If the script declares only 3D outputs, the node reports that it produced none of its declared outputs.
 
 Outputs appear in an **Outputs** group once the script has marked Write nodes. They fill in after a successful run.
 
@@ -46,12 +46,15 @@ The run does not start when:
 - No Nuke is set up. The message is "nuke_executable is not set and nuke.executable engine setting is empty".
 - The Nuke program is missing. The message is "Nuke executable not found: " followed by the path.
 
-If Nuke starts and then exits with an error, `was_successful` is false and `result_details` starts with "FAILURE: Nuke exited with return code" followed by the last 20 lines of Nuke's log. A failed render of any one output makes the whole run fail, and none of the outputs are returned.
+If the node has no annotated inputs or outputs, it warns near Script Path and fails before launching Nuke. Turn off `nuke.empty_sidecar_is_error` in Library Settings if the script only needs to run on-open callbacks. An input-only script can run with either setting. A successful run with no declared outputs reports "Script ran. No outputs were rendered."
 
-If something is connected to the **Failed** output, the workflow carries on down that path after a Nuke error. If not, the workflow stops with the same message. The errors below stop the workflow whether or not **Failed** is connected:
+An unreadable sidecar fails the run with the file path and repair steps. If the sidecar and the node have different ports or controls, click **Refresh UI** before rendering or baking.
 
-- A frame sequence input with no frames. The message is "Input 'plate' received a sequence with no frames (range 0 to -1). Check the upstream scan: the pattern matched nothing on disk."
-- A Sequence output with no frames in the render range. The message is "No frames found for sequence at" followed by the path.
+Nuke renders each sequence to a temporary location. It must write a nonempty file for every frame in the requested range before the sequence is published. When Nuke exits normally, the node lists missing or incomplete outputs in Status and publishes the verified ones. The run fails if no declared outputs can be published. A nonzero Nuke exit leaves the existing published outputs untouched. If a file write fails during sequence publication, the node fails and withholds the sequence output. Frames already replaced during that publication remain on disk.
+
+Expand **Logs** on the node for a selection of Nuke's messages. The node keeps errors and warnings first and reports when it omits lines. After a nonzero exit, **Status** also includes the end of Nuke's error output when available.
+
+Connect **Failed** to handle a render failure and continue the workflow. A sequence output directory or publication error follows the same path. A frame sequence input with no frames stops the workflow even when **Failed** is connected. The message is "Input 'plate' received a sequence with no frames (range 0 to -1). Check the upstream scan: the pattern matched nothing on disk."
 
 ## Baked copies
 
