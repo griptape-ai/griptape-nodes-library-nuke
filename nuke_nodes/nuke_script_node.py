@@ -322,16 +322,26 @@ def _start_headless_job(launch: HeadlessLaunch, manifest: JobManifest, *, env: d
     return provider.result(provider.submit(manifest))
 
 
-def _headless_failure(result: JobResult, exit_message: str, log_lines: int) -> str | None:
+def _headless_failure(
+    result: JobResult,
+    exit_message: str,
+    log_lines: int,
+    *,
+    log_line_length: int | None = None,
+    empty_log: str | None = None,
+) -> str | None:
     if result.status is JobStatus.SUCCEEDED:
         return None
     if result.return_code != 0:
         details = exit_message.format(code=result.return_code)
     else:
         details = result.completion_error or "Nuke job failed."
-    if result.log:
-        return f"{details}:\n" + "\n".join(result.log[-log_lines:])
-    return f"{details}:\n(no output)" if result.return_code != 0 else details
+    tail = result.log[-log_lines:]
+    if log_line_length is not None:
+        tail = [line[-log_line_length:] for line in tail]
+    if not tail and result.return_code != 0 and empty_log is not None:
+        tail = [empty_log]
+    return "\n".join([details, *tail])
 
 
 def _build_open_in_nuke_launch(
@@ -1150,7 +1160,7 @@ class NukeScriptNode(SuccessFailureNode):
         except NukeLaunchError as exc:
             return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
 
-        if failure := _headless_failure(result, "Bake failed (exit {code})", 10):
+        if failure := _headless_failure(result, "Bake failed (exit {code}):", 10, empty_log="(no output)"):
             return NodeMessageResult(success=False, details=failure, altered_workflow_state=False)
 
         reported_path = result.outputs.get("baked_script")
@@ -1405,15 +1415,13 @@ class NukeScriptNode(SuccessFailureNode):
                 return
 
             self._forward_runner_logs(result)
-            if result.status is JobStatus.FAILED:
-                if result.return_code != 0:
-                    message = f"Nuke exited with return code {result.return_code}. See Logs for details."
-                else:
-                    message = result.completion_error or "Nuke job failed."
-                if result.log:
-                    tail = "\n".join(line[-_MAX_LOG_LINE_LENGTH:] for line in result.log[-_FAILURE_LOG_LINES:])
-                    message = f"{message}\n{tail}"
-                self._report_render_failure(RuntimeError(message))
+            if failure := _headless_failure(
+                result,
+                "Nuke exited with return code {code}. See Logs for details.",
+                _FAILURE_LOG_LINES,
+                log_line_length=_MAX_LOG_LINE_LENGTH,
+            ):
+                self._report_render_failure(RuntimeError(failure))
                 return
 
             if not outputs:
