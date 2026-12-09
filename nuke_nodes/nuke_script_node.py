@@ -1166,9 +1166,9 @@ class NukeScriptNode(SuccessFailureNode):
         warnings: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
         regular: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
         for line in result.stdout[-_MAX_LOG_EVENTS:]:
-            regular.append(f"Nuke stdout: {line[:_MAX_LOG_LINE_LENGTH]}")
+            regular.append(f"Nuke: {line[:_MAX_LOG_LINE_LENGTH]}")
         for line in result.log:
-            message = f"Nuke stderr: {line[:_MAX_LOG_LINE_LENGTH]}"
+            message = f"Nuke (error): {line[:_MAX_LOG_LINE_LENGTH]}"
             if line.startswith(("ERROR:", "FATAL:")):
                 errors.append(message)
             elif line.startswith("WARNING:"):
