@@ -2018,6 +2018,36 @@ def test_save_baked_copy_requires_runner_confirmation(
     assert diagnostic in result.details
 
 
+@pytest.mark.parametrize("action", ["render", "bake"])
+def test_headless_runner_failure_appends_logs_without_extra_punctuation(
+    action: str, script_copy: Path, nuke_executable: Path
+) -> None:
+    node = _make_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script_copy),
+        "nuke_executable": str(nuke_executable),
+        "baked_script_path": str(script_copy.with_name("baked.nk")),
+    }.get
+    config = {"nuke.empty_sidecar_is_error": False}
+    expected = "Nuke runner reported failure.\nERROR: Could not load the script"
+    with (
+        patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        _confirm_runner_completion(launch, {}, succeeded=False)
+        launch.return_value.stderr = StringIO("ERROR: Could not load the script\n")
+
+        if action == "render":
+            node.process()
+            node._set_status_results.assert_called_once_with(
+                was_successful=False, result_details=f"FAILURE: {expected}"
+            )
+        else:
+            result = node._save_baked_copy(MagicMock(), MagicMock())
+            assert not result.success
+            assert result.details == expected
+
+
 def test_save_baked_copy_reports_a_nonzero_exit_separately_from_launch_failure(tmp_path: Path) -> None:
     script = tmp_path / "comp.nk"
     executable = tmp_path / "Nuke.exe"
