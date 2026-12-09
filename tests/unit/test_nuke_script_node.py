@@ -2491,6 +2491,47 @@ class TestSaveBakedCopy:
         if state == "wrong-path":
             assert baked.read_bytes() == script_copy.read_bytes()
 
+    def test_bake_verifies_the_trimmed_destination(
+        self, script_copy: Path, nuke_executable: Path, baked_fixture: Path
+    ) -> None:
+        node = _make_node()
+        node.get_parameter_value.side_effect = {
+            "script_path": str(script_copy),
+            "nuke_executable": str(nuke_executable),
+            "baked_script_path": f"  {baked_fixture} \t",
+        }.get
+        with (
+            patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests({})),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            provider.return_value.result.return_value = JobResult(
+                "bake", JobStatus.SUCCEEDED, 0, outputs={"baked_script": baked_fixture.as_posix()}
+            )
+
+            result = node._save_baked_copy(MagicMock(), MagicMock())
+
+        assert result.success, result.details
+        assert result.details == f"Baked copy saved to:\n{baked_fixture}"
+        manifest = provider.return_value.submit.call_args.args[0]
+        assert manifest.bake_output_path == baked_fixture.as_posix()
+
+    def test_bake_rejects_a_whitespace_only_destination(self, script_copy: Path, nuke_executable: Path) -> None:
+        node = _make_node()
+        node.get_parameter_value.side_effect = {
+            "script_path": str(script_copy),
+            "nuke_executable": str(nuke_executable),
+            "baked_script_path": " \t",
+        }.get
+        with (
+            patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests({})),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+        ):
+            result = node._save_baked_copy(MagicMock(), MagicMock())
+
+        assert not result.success
+        assert result.details == "Set 'Baked Script Output Path' first."
+        provider.assert_not_called()
+
     def test_unreadable_sidecar_blocks_bake_with_repair_instructions(self, render_node: Any, script_copy: Path) -> None:
         script_copy.with_suffix(".gt.json").write_text("{", encoding="utf-8")
         with patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider:
