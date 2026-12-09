@@ -664,7 +664,8 @@ arrives. Never branch on the declared type at runtime.
       "file_format": null,
       "tooltip": "What the shot is about.",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     },
     {
       "node": "Start Flow",
@@ -678,7 +679,8 @@ arrives. Never branch on the declared type at runtime.
       "file_format": null,
       "tooltip": "",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     },
     {
       "node": "Start Flow",
@@ -692,7 +694,8 @@ arrives. Never branch on the declared type at runtime.
       "file_format": null,
       "tooltip": "",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     }
   ],
   "outputs": [
@@ -708,7 +711,8 @@ arrives. Never branch on the declared type at runtime.
       "file_format": null,
       "tooltip": "",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     },
     {
       "node": "End Flow",
@@ -722,7 +726,8 @@ arrives. Never branch on the declared type at runtime.
       "file_format": null,
       "tooltip": "",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     },
     {
       "node": "End Flow",
@@ -736,7 +741,8 @@ arrives. Never branch on the declared type at runtime.
       "file_format": null,
       "tooltip": "",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     }
   ]
 }
@@ -816,7 +822,8 @@ workflow whose inputs have been touched.
       "file_format": null,
       "tooltip": "What the shot is about.",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     }
   ],
   "outputs": [
@@ -832,7 +839,8 @@ workflow whose inputs have been touched.
       "file_format": null,
       "tooltip": "",
       "settable": true,
-      "hidden": false
+      "hidden": false,
+      "multiline": false
     }
   ],
   "input_values": {
