@@ -1080,7 +1080,7 @@ class NukeScriptNode(SuccessFailureNode):
     ) -> NodeMessageResult:
         resolution = self._resolve_script_path()
         script_path = resolution.path
-        baked_path = self.get_parameter_value("baked_script_path")
+        baked_path = (self.get_parameter_value("baked_script_path") or "").strip()
 
         if script_path is None or not os.path.exists(script_path):
             return NodeMessageResult(success=False, details=describe_failure(resolution), altered_workflow_state=False)
@@ -1143,7 +1143,7 @@ class NukeScriptNode(SuccessFailureNode):
             inputs=inputs,
             outputs=outputs,
             knob_overrides=knob_overrides,
-            bake_output_path=str(baked_path),
+            bake_output_path=baked_path,
         )
         try:
             result = _start_headless_job(launch, manifest, env=env)
