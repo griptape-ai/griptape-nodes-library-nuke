@@ -37,7 +37,7 @@
         "icon": "logos/nuke.png",
         "hidden_from_library": true,
         "deprecation": {
-          "deprecation_message": "Use Start Flow. Publish to Nuke Gizmo now works with the standard Start Flow node."
+          "deprecation_message": "Use Start Flow. Publish to Nuke Gizmo now works with the standard Start Flow node. If this workflow was published before, publish it once more before replacing this node, so the Nuke Configuration node it adds keeps the install path and version."
         }
       }
     },

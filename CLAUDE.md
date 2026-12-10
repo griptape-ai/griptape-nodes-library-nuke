@@ -10,7 +10,7 @@ A Griptape Nodes library for Foundry Nuke integration. Two integration direction
 ## Key Files
 
 ```
-nuke_nodes/              Griptape node classes (NukeStartFlow, NukeEndFlow, NukeScriptNode)
+nuke_nodes/              Griptape node classes (NukeScriptNode, NukeConfiguration; deprecated NukeStartFlow/NukeEndFlow)
   nuke_script_node.py      NukeScriptNode — dynamic ports, expose-knob, Open in Nuke, render
   artifacts.py             CameraMatrixArtifact for 4×4 camera-to-world matrix outputs
 publish_gizmo/           Gizmo publisher — packages workflows as versioned .gizmo files
