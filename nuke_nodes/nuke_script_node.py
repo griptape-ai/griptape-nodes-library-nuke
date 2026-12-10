@@ -50,12 +50,12 @@ from griptape_nodes.retained_mode.events.project_events import GetPathForMacroRe
 from griptape_nodes.retained_mode.events.secrets_events import GetSecretValueRequest, GetSecretValueResultSuccess
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 from griptape_nodes.retained_mode.variable_types import VariableScope
-from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
+from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload, ButtonState
 from griptape_nodes.traits.file_system_picker import FileSystemPicker
 from griptape_nodes.traits.options import Options
 from griptape_nodes.traits.slider import Slider
 
-from execution.direct import DirectSubprocessProvider, sanitize_nuke_launch_env
+from execution.direct import DirectSubprocessProvider, NukeVersionProbeError, sanitize_nuke_launch_env
 from execution.installations import (
     HeadlessLaunch,
     NukeInstallation,
@@ -111,9 +111,7 @@ _ENV_SETTING = "nuke.env"
 # Fallback Nuke binary when neither the nuke_executable parameter nor an installation is set.
 _EXECUTABLE_SETTING = "nuke.executable"
 
-# Probing `--version` starts a process, so a version is reused until the executable or its environment
-# changes, or Refresh UI clears it for a launcher that now starts a different Nuke.
-_nuke_majors: dict[tuple[str, int, str], int] = {}
+_VERSION_NEEDED = "Open in Nuke needs it to choose the Griptape Annotator build."
 
 _TEMP_SUFFIX: dict[str, str] = {
     "ThreeDUrlArtifact": ".obj",
@@ -140,10 +138,126 @@ def _normalise_license_key(env: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def _nuke_major_key(executable_path: str, env: Mapping[str, str]) -> tuple[str, int, str]:
+_ProbeKey = tuple[str, str, int, str]
+
+
+def _nuke_major_key(executable_path: str, env: Mapping[str, str]) -> _ProbeKey:
+    # The invoked path as well as the target: a launcher can pick a Nuke from the name it is run as.
     # A digest rather than the env itself, which carries the Foundry licence.
     env_digest = hashlib.sha256(json.dumps(sorted(env.items())).encode()).hexdigest()
-    return (os.path.realpath(executable_path), os.stat(executable_path).st_mtime_ns, env_digest)
+    return (
+        os.path.abspath(executable_path),
+        os.path.realpath(executable_path),
+        os.stat(executable_path).st_mtime_ns,
+        env_digest,
+    )
+
+
+class _ProbeAnswer(NamedTuple):
+    nuke_major: int = 0
+    error: str = ""
+
+
+def _probe_nuke_major(executable_path: str, env: Mapping[str, str]) -> _ProbeAnswer:
+    try:
+        output = DirectSubprocessProvider.version_output(executable_path, env)
+    except NukeVersionProbeError as exc:
+        return _ProbeAnswer(error=f"`{executable_path} --version` {exc}. {_VERSION_NEEDED}")
+    except Exception as exc:
+        _logger.exception("Open in Nuke failed for %s", executable_path)
+        return _ProbeAnswer(error=f"Open in Nuke failed: {exc}")
+    nuke_major = parse_nuke_version_output(output)
+    if not nuke_major:
+        return _ProbeAnswer(
+            error=(
+                f"`{executable_path} --version` printed no Nuke version line. {_VERSION_NEEDED} "
+                "Check that the executable runs Nuke 10 to 30."
+            )
+        )
+    return _ProbeAnswer(nuke_major)
+
+
+class _PendingProbe(NamedTuple):
+    thread: threading.Thread
+    on_answer: list[Callable[[_ProbeAnswer], object]]
+
+
+class _VersionProbes:
+    """Nuke majors reported by `--version`, with one probe in flight per key however many clicks wait on it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._majors: dict[_ProbeKey, int] = {}
+        self._pending: dict[_ProbeKey, _PendingProbe] = {}
+
+    def cached(self, key: _ProbeKey) -> int:
+        with self._lock:
+            return self._majors.get(key, 0)
+
+    def ask(
+        self,
+        key: _ProbeKey,
+        executable_path: str,
+        env: Mapping[str, str],
+        on_answer: Callable[[_ProbeAnswer], object],
+    ) -> threading.Thread:
+        """Call on_answer from a probe thread once `--version` answers, and return that thread."""
+        with self._lock:
+            pending = self._pending.get(key)
+            if pending is None:
+                waiting: list[Callable[[_ProbeAnswer], object]] = []
+                thread = threading.Thread(
+                    target=self._probe,
+                    args=(key, waiting, executable_path, env),
+                    name="nuke-version-probe",
+                    daemon=True,
+                )
+                # Before publishing it, so a thread that cannot start leaves no click waiting on it.
+                thread.start()
+                pending = self._pending[key] = _PendingProbe(thread, waiting)
+            pending.on_answer.append(on_answer)
+        return pending.thread
+
+    def forget(self) -> None:
+        # A probe already running still answers its clicks, but no longer fills the cache.
+        with self._lock:
+            self._majors.clear()
+            self._pending.clear()
+
+    def _probe(
+        self,
+        key: _ProbeKey,
+        waiting: list[Callable[[_ProbeAnswer], object]],
+        executable_path: str,
+        env: Mapping[str, str],
+    ) -> None:
+        answer = _probe_nuke_major(executable_path, env)
+        with self._lock:
+            pending = self._pending.get(key)
+            if pending is not None and pending.on_answer is waiting:
+                del self._pending[key]
+                if answer.nuke_major:
+                    self._majors[key] = answer.nuke_major
+        for on_answer in waiting:
+            try:
+                on_answer(answer)
+            except Exception:
+                _logger.exception("Open in Nuke could not finish for %s", executable_path)
+
+
+# Probing `--version` starts a process, so a version is reused until the executable or its environment
+# changes, or Refresh UI clears it for a launcher that now starts a different Nuke.
+_version_probes = _VersionProbes()
+
+
+class _ProbeButton(Button):
+    """A button whose loading state lasts only for the engine's own probe, so saved and pasted copies start normal."""
+
+    def to_state(self) -> dict[str, Any]:
+        state = super().to_state()
+        if state["state"] == "loading":
+            state["state"] = "normal"
+        return state
 
 
 class _AnnotatorLaunch(NamedTuple):
@@ -375,6 +489,8 @@ class NukeScriptNode(SuccessFailureNode):
         self._dynamic_param_names: list[str] = []
         self._dynamic_group_names: list[str] = []
         self._version_probe: threading.Thread | None = None
+        # Identifies the click waiting on a probe, so an answer for a deleted node or an older click is dropped.
+        self._pending_click: object | None = None
 
         script_path_param = ParameterString(
             name="script_path",
@@ -442,20 +558,24 @@ class NukeScriptNode(SuccessFailureNode):
                 allow_output=False,
             )
         )
-        self.add_parameter(
-            ParameterButton(
-                name="open_in_nuke",
+        open_in_nuke_tooltip = (
+            "Open Nuke with the Griptape Annotator panel loaded and current overrides pre-applied. "
+            "Use the panel to mark I/O nodes and expose knobs, then save the .gt.json sidecar."
+        )
+        open_in_nuke = ParameterButton(name="open_in_nuke", tooltip=open_in_nuke_tooltip, allow_output=False)
+        for trait in open_in_nuke.find_elements_by_type(Button):
+            open_in_nuke.remove_trait(trait)
+        open_in_nuke.add_trait(
+            _ProbeButton(
                 label="Open in Nuke",
-                tooltip=(
-                    "Open Nuke with the Griptape Annotator panel loaded and current overrides pre-applied. "
-                    "Use the panel to mark I/O nodes and expose knobs, then save the .gt.json sidecar."
-                ),
+                tooltip=open_in_nuke_tooltip,
                 variant="secondary",
                 full_width=True,
-                allow_output=False,
+                loading_label="Checking Nuke version",
                 on_click=self._open_in_nuke,
             )
         )
+        self.add_parameter(open_in_nuke)
         self._open_in_nuke_error = ParameterMessage(
             name="open_in_nuke_error", variant="error", title="Open in Nuke", value="", hide=True
         )
@@ -532,7 +652,7 @@ class NukeScriptNode(SuccessFailureNode):
         button: Button,  # noqa: ARG002
         details: ButtonDetailsMessagePayload,  # noqa: ARG002
     ) -> NodeMessageResult:
-        if self._version_probe is not None and self._version_probe.is_alive():
+        if self._pending_click is not None:
             return NodeMessageResult(
                 success=False,
                 details="Open in Nuke is still asking Nuke for its version. Nuke opens when it answers.",
@@ -557,18 +677,25 @@ class NukeScriptNode(SuccessFailureNode):
             overrides=self._build_knob_overrides(self._load_annotations(script_path).expose_knobs),
         )
         key = _nuke_major_key(launch.executable_path, launch.env)
-        nuke_major = _nuke_majors.get(key, 0)
+        nuke_major = _version_probes.cached(key)
         if nuke_major:
             return self._launch_annotator(launch, nuke_major)
 
         # Button clicks run on the engine's event loop, and the probe can take its full timeout.
-        self._version_probe = threading.Thread(
-            target=self._probe_and_launch_annotator,
-            args=(launch, key, _nuke_majors, self._open_in_nuke_error_reporter()),
-            name="nuke-version-probe",
-            daemon=True,
-        )
-        self._version_probe.start()
+        click = object()
+        self._pending_click = click
+        self._set_open_in_nuke_button_state("loading")
+        try:
+            self._version_probe = _version_probes.ask(
+                key,
+                launch.executable_path,
+                launch.env,
+                self._on_engine_loop(lambda answer: self._finish_open_in_nuke(click, launch, answer)),
+            )
+        except RuntimeError as exc:
+            self._pending_click = None
+            self._set_open_in_nuke_button_state("normal")
+            return NodeMessageResult(success=False, details=f"Open in Nuke failed: {exc}", altered_workflow_state=False)
         return NodeMessageResult(
             success=True,
             details=(
@@ -581,52 +708,42 @@ class NukeScriptNode(SuccessFailureNode):
             altered_workflow_state=False,
         )
 
-    def _probe_and_launch_annotator(
-        self,
-        launch: _AnnotatorLaunch,
-        key: tuple[str, int, str],
-        nuke_majors: dict[tuple[str, int, str], int],
-        report_error: Callable[[str], object],
-    ) -> None:
-        try:
-            output = DirectSubprocessProvider.version_output(launch.executable_path, launch.env)
-            nuke_major = parse_nuke_version_output(output)
-            if not nuke_major:
-                report_error(
-                    f"Could not read a Nuke version from `{launch.executable_path} --version`. "
-                    "Open in Nuke needs it to choose the Griptape Annotator build. "
-                    "Check that the executable runs Nuke 10 to 30."
-                )
-                return
-            # Refresh UI replaces this cache, so it forgets the answer of a probe it outlived.
-            nuke_majors[key] = nuke_major
-            result = self._launch_annotator(launch, nuke_major)
-        except Exception as exc:
-            _logger.exception("Open in Nuke failed for %s", launch.executable_path)
-            report_error(f"Open in Nuke failed: {exc}")
-            return
-        if not result.success:
-            report_error(result.details)
-
-    def _open_in_nuke_error_reporter(self) -> Callable[[str], object]:
-        """Return a thread-safe way to show an Open in Nuke error on this node from the engine's loop."""
+    def _on_engine_loop(self, callback: Callable[[_ProbeAnswer], None]) -> Callable[[_ProbeAnswer], None]:
+        """Return a thread-safe way to run callback on the engine's loop, where node state may change."""
         context = contextvars.copy_context()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return lambda message: context.run(self._show_open_in_nuke_error, message)
+            return lambda answer: context.run(callback, answer)
 
-        def report(message: str) -> None:
-            # The loop is closed once the engine shuts down, and there is no node left to show it on.
+        def run(answer: _ProbeAnswer) -> None:
+            # The loop is closed once the engine shuts down, and there is no node left to update.
             with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(self._show_open_in_nuke_error, message, context=context)
+                loop.call_soon_threadsafe(callback, answer, context=context)
 
-        return report
+        return run
 
-    def _show_open_in_nuke_error(self, message: str) -> None:
-        self._set_open_in_nuke_error(message)
+    def _finish_open_in_nuke(self, click: object, launch: _AnnotatorLaunch, answer: _ProbeAnswer) -> None:
+        if self._pending_click is not click:
+            return
+        self._pending_click = None
+        self._set_open_in_nuke_button_state("normal")
+        error = answer.error
+        if not error:
+            try:
+                result = self._launch_annotator(launch, answer.nuke_major)
+            except Exception as exc:
+                _logger.exception("Open in Nuke failed for %s", launch.executable_path)
+                error = f"Open in Nuke failed: {exc}"
+            else:
+                error = "" if result.success else result.details
+        self._set_open_in_nuke_error(error)
         # The engine sends element changes when a request finishes, and none is running now.
         self.emit_parameter_changes()
+
+    def after_node_deleted(self) -> None:
+        # Deleting the node or closing its workflow abandons a click still waiting on its probe.
+        self._pending_click = None
 
     @staticmethod
     def _launch_annotator(launch: _AnnotatorLaunch, nuke_major: int) -> NodeMessageResult:
@@ -642,9 +759,10 @@ class NukeScriptNode(SuccessFailureNode):
                 + ([existing_nuke_path] if existing_nuke_path else [])
             )
             env["NUKE_PATH"] = os.pathsep.join(nuke_path_parts)
-        except RuntimeError:
-            if nuke_path_dirs:
-                env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
+        except RuntimeError as exc:
+            return NodeMessageResult(
+                success=False, details=f"{exc}. Nuke was not opened.", altered_workflow_state=False
+            )
 
         try:
             cmd = _build_open_in_nuke_launch(launch.executable_path, launch.script_path, launch.overrides)
@@ -663,6 +781,11 @@ class NukeScriptNode(SuccessFailureNode):
             altered_workflow_state=False,
         )
 
+    def _set_open_in_nuke_button_state(self, state: ButtonState) -> None:
+        button = self.get_parameter_by_name("open_in_nuke")
+        if isinstance(button, ParameterButton) and button.state != state:
+            button.state = state
+
     def _set_open_in_nuke_error(self, message: str) -> None:
         element = self._open_in_nuke_error
         if element.value != message:
@@ -680,8 +803,7 @@ class NukeScriptNode(SuccessFailureNode):
         button: Button,  # noqa: ARG002
         details: ButtonDetailsMessagePayload,  # noqa: ARG002
     ) -> NodeMessageResult:
-        global _nuke_majors  # noqa: PLW0603
-        _nuke_majors = {}
+        _version_probes.forget()
         try:
             self._refresh_installation_choices()
         except NukeInstallationConfigError as exc:

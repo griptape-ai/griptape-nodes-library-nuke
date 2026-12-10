@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import os
@@ -7,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -33,20 +35,136 @@ def sanitize_nuke_launch_env(base_env: Mapping[str, str], overrides: Mapping[str
     return {**{key: value for key, value in base_env.items() if key not in _STRIPPED_ENV_VARS}, **overrides}
 
 
-def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
-    if sys.platform == "win32":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)  # noqa: S607
-    process.kill()
-    process.wait()
-    _kill_process_group(process)
+class NukeVersionProbeError(Exception):
+    """`--version` gave no output to read; the message says why without repeating the launcher's output."""
+
+
+class _ProbeProcess:
+    """A `--version` process and, on Windows, the job object that holds what it starts."""
+
+    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+        self.process = process
+        self._job = _kill_on_close_job(process)
+
+    def stop(self) -> None:
+        if self._job is not None:
+            _terminate_job(self._job)
+        elif sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.process.pid)], capture_output=True, check=False)  # noqa: S607
+        self.process.kill()
+        self.process.wait()
+        self.stop_leftovers()
+
+    def stop_leftovers(self) -> None:
+        if self._job is not None:
+            _terminate_job(self._job)
+        else:
+            _kill_process_group(self.process)
+
+    def close(self) -> None:
+        job, self._job = self._job, None
+        if job is not None:
+            _close_job(job)
+
+
+_live_probes: set[_ProbeProcess] = set()
+_live_probes_lock = threading.Lock()
+
+
+@atexit.register
+def _stop_live_probes() -> None:
+    # Probes wait on daemon threads, which the interpreter abandons at exit without stopping their processes.
+    with _live_probes_lock:
+        probes = list(_live_probes)
+    for probe in probes:
+        with contextlib.suppress(OSError):
+            probe.stop()
 
 
 def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
-    # The session outlives its leader, so this also stops a Nuke that a launcher started and left running.
-    # Windows has no equivalent once the launcher has exited.
+    # The group outlives its leader, so this also stops a Nuke that a launcher started and left running.
+    # It reaches only processes still in the group: one that calls setsid() or setpgid() escapes it.
     if sys.platform != "win32":
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
+
+
+def _kill_on_close_job(process: subprocess.Popen[bytes]) -> int | None:
+    """Put a Windows process in a job that ends it and its descendants, or return None if that fails."""
+    # A process the probe starts before it joins the job escapes it; a launcher reaching that point that
+    # fast is unlikely, and taskkill /T covers it on timeout.
+    if sys.platform != "win32":
+        return None
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    job_object_limit_kill_on_job_close = 0x2000
+    job_object_extended_limit_information = 9
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return None
+    limits = _ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = job_object_limit_kill_on_job_close
+    if not (
+        kernel32.SetInformationJobObject(
+            job, job_object_extended_limit_information, ctypes.byref(limits), ctypes.sizeof(limits)
+        )
+        and kernel32.AssignProcessToJobObject(job, int(process._handle))  # noqa: SLF001
+    ):
+        kernel32.CloseHandle(job)
+        return None
+    return job
+
+
+def _terminate_job(job: int) -> None:
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject(job, 1)
+
+
+def _close_job(job: int) -> None:
+    if sys.platform == "win32":
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(job)
 
 
 class DirectSubprocessProvider:
@@ -65,7 +183,7 @@ class DirectSubprocessProvider:
 
     @staticmethod
     def version_output(executable_path: str, env: Mapping[str, str]) -> str:
-        """Return what `executable_path --version` prints, or an empty string if it fails."""
+        """Return what `executable_path --version` prints, raising NukeVersionProbeError if it fails."""
         # A file, not a pipe: a Nuke the launcher started would inherit a pipe and keep the read open.
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
             try:
@@ -77,16 +195,28 @@ class DirectSubprocessProvider:
                     env=dict(env),
                     start_new_session=True,
                 )
-            except OSError:
-                return ""
+            except OSError as exc:
+                raise NukeVersionProbeError(f"could not start: {exc.strerror or exc}") from exc
+            probe = _ProbeProcess(process)
+            with _live_probes_lock:
+                _live_probes.add(probe)
             try:
-                returncode = process.wait(timeout=_VERSION_PROBE_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                _kill_process_tree(process)
-                return ""
-            _kill_process_group(process)
+                try:
+                    returncode = process.wait(timeout=_VERSION_PROBE_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    probe.stop()
+                    raise NukeVersionProbeError(
+                        f"did not finish within {_VERSION_PROBE_TIMEOUT_SECONDS} seconds"
+                    ) from None
+                probe.stop_leftovers()
+            finally:
+                with _live_probes_lock:
+                    _live_probes.discard(probe)
+                probe.close()
+            if returncode < 0:
+                raise NukeVersionProbeError(f"was stopped by signal {-returncode}")
             if returncode != 0:
-                return ""
+                raise NukeVersionProbeError(f"exited with code {returncode}")
             output.seek(0)
             return output.read()
 

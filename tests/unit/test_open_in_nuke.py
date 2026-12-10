@@ -10,8 +10,9 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
 
-from execution.direct import sanitize_nuke_launch_env
+from execution.direct import NukeVersionProbeError, sanitize_nuke_launch_env
 from nuke_nodes import nuke_script_node
 from nuke_nodes.nuke_script_node import _build_open_in_nuke_launch
 from nuke_runner.manifest import KnobOverride
@@ -20,7 +21,7 @@ from tests.unit.nuke_script_node_fakes import answer_config_requests, click_open
 
 @pytest.fixture(autouse=True)
 def _no_cached_versions(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(nuke_script_node, "_nuke_majors", {})
+    monkeypatch.setattr(nuke_script_node, "_version_probes", nuke_script_node._VersionProbes())
 
 
 @pytest.fixture(autouse=True)
@@ -330,6 +331,184 @@ def test_refresh_ui_during_a_probe_discards_its_version(tmp_path: Path, version_
         click_open_in_nuke(node)
 
     assert version_output.call_count == 2
+
+
+def test_open_in_nuke_probes_each_name_a_launcher_is_invoked_by(tmp_path: Path, version_output: MagicMock) -> None:
+    launcher = tmp_path / "launcher"
+    launcher.touch()
+    script = tmp_path / "comp.nk"
+    script.touch()
+    aliases = [tmp_path / "nuke15", tmp_path / "nuke17"]
+    for alias in aliases:
+        alias.symlink_to(launcher)
+    version_output.side_effect = lambda path, _env: f"Nuke {Path(path).name.removeprefix('nuke')}.0v1 64 bit\n"
+    node = make_nuke_script_node()
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path) as get_plugin,
+        patch("execution.direct.subprocess.Popen"),
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        for alias in [*aliases, *aliases]:
+            node.get_parameter_value.side_effect = {"script_path": str(script), "nuke_executable": str(alias)}.get
+            click_open_in_nuke(node)
+
+    assert version_output.call_count == 2
+    assert [c.args[0] for c in get_plugin.call_args_list] == [15, 17, 15, 17]
+
+
+def test_open_in_nuke_shares_a_probe_between_nodes_and_opens_each_script(
+    tmp_path: Path, version_output: MagicMock
+) -> None:
+    executable = tmp_path / "Nuke"
+    executable.touch()
+    answer = threading.Event()
+    version_output.side_effect = lambda *_: answer.wait(5) and "Nuke 15.1v3 64 bit\n"
+    nodes = []
+    for name in ("a.nk", "b.nk"):
+        script = tmp_path / name
+        script.touch()
+        node = make_nuke_script_node()
+        node.get_parameter_value.side_effect = {"script_path": str(script), "nuke_executable": str(executable)}.get
+        nodes.append(node)
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        for node in nodes:
+            node._open_in_nuke(MagicMock(), MagicMock())
+        assert nodes[0]._version_probe is nodes[1]._version_probe
+        answer.set()
+        nodes[0]._version_probe.join()
+
+    version_output.assert_called_once()
+    startups = [Path(c.args[0][-1]).read_text(encoding="utf-8") for c in launch.call_args_list]
+    assert [name for name in ("a.nk", "b.nk") if any(name in startup for startup in startups)] == ["a.nk", "b.nk"]
+
+
+@pytest.mark.parametrize("probe_output", ["Nuke 15.1v3 64 bit\n", ""], ids=["version", "no-version"])
+def test_open_in_nuke_drops_a_click_whose_node_was_deleted(
+    tmp_path: Path, version_output: MagicMock, probe_output: str
+) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    answer = threading.Event()
+    version_output.side_effect = lambda *_: answer.wait(5) and probe_output
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        node._open_in_nuke(MagicMock(), MagicMock())
+        node.after_node_deleted()
+        answer.set()
+        node._version_probe.join()
+
+    launch.assert_not_called()
+    node.emit_parameter_changes.assert_not_called()
+    assert node._open_in_nuke_error.hide
+
+
+def test_open_in_nuke_shows_the_button_loading_while_it_probes(tmp_path: Path, version_output: MagicMock) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    button = ParameterButton(name="open_in_nuke", label="Open in Nuke")
+    node.add_parameter(button)
+    answer = threading.Event()
+    version_output.side_effect = lambda *_: answer.wait(5) and "Nuke 15.1v3 64 bit\n"
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("execution.direct.subprocess.Popen"),
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        node._open_in_nuke(MagicMock(), MagicMock())
+        assert button.state == "loading"
+        answer.set()
+        node._version_probe.join()
+
+    assert button.state == "normal"
+
+
+def test_open_in_nuke_does_not_save_the_button_loading() -> None:
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("execution.installations.auto_discover_installations", return_value=[]),
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        node = nuke_script_node.NukeScriptNode("NukeScriptNode1")
+    button = node.get_parameter_by_name("open_in_nuke")
+    assert isinstance(button, ParameterButton)
+
+    button.state = "loading"
+
+    assert button.ui_options["state"] == "loading"
+    assert button.ui_options["loading_label"] == "Checking Nuke version"
+    assert [state["trait_state"]["state"] for state in button.trait_states()] == ["normal"]
+
+
+def test_open_in_nuke_shows_an_error_the_deferred_launch_raises(tmp_path: Path) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    button = ParameterButton(name="open_in_nuke", label="Open in Nuke")
+    node.add_parameter(button)
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("execution.direct.subprocess.Popen", side_effect=ValueError("embedded null byte")),
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        click_open_in_nuke(node)
+
+    assert node._open_in_nuke_error.value == "Open in Nuke failed: embedded null byte"
+    assert button.state == "normal"
+    node.emit_parameter_changes.assert_called_once()
+
+
+def test_open_in_nuke_does_not_open_a_nuke_without_an_annotator_build(
+    tmp_path: Path, version_output: MagicMock
+) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    version_output.return_value = "Nuke 13.0v1 64 bit\n"
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        click_open_in_nuke(node)
+        probed_error = node._open_in_nuke_error.value
+        cached = click_open_in_nuke(node)
+
+    launch.assert_not_called()
+    assert "No Griptape Annotator plugin available for Nuke 13" in probed_error
+    assert not cached.success
+    assert "Nuke was not opened" in cached.details
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        pytest.param(NukeVersionProbeError("exited with code 23"), "exited with code 23", id="exit-code"),
+        pytest.param(
+            NukeVersionProbeError("did not finish within 10 seconds"), "did not finish within 10 seconds", id="timeout"
+        ),
+        pytest.param("Usage: launcher [options]\n", "printed no Nuke version line", id="unrecognised"),
+    ],
+)
+def test_open_in_nuke_says_why_the_version_probe_failed(
+    tmp_path: Path, version_output: MagicMock, failure: object, reason: str
+) -> None:
+    node, executable = _open_in_nuke_node(tmp_path)
+    if isinstance(failure, Exception):
+        version_output.side_effect = failure
+    else:
+        version_output.return_value = failure
+    with patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine:
+        engine.handle_request.side_effect = answer_config_requests({})
+        click_open_in_nuke(node)
+
+    assert node._open_in_nuke_error.value.startswith(f"`{executable} --version` {reason}.")
+    assert "Usage" not in node._open_in_nuke_error.value
 
 
 def test_open_in_nuke_reports_a_missing_override_with_valid_fallbacks(tmp_path: Path) -> None:

@@ -57,6 +57,7 @@ def make_nuke_script_node() -> Any:
     )
     node._open_in_nuke_error = ParameterMessage(name="open_in_nuke_error", variant="error", value="", hide=True)
     node._version_probe = None
+    node._pending_click = None
     node.emit_parameter_changes = MagicMock()
     node.metadata = {}
     node.parameter_output_values = MagicMock()
