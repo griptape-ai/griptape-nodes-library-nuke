@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import signal
 import subprocess
+import sys
 import tempfile
 import uuid
 from collections import deque
@@ -23,6 +26,8 @@ _MAX_DIAGNOSTIC_LINES = 100
 _MAX_CAPTURE_LINE_LENGTH = 1024
 _MAX_DIAGNOSTIC_LINE_LENGTH = 500
 _STDERR_TAIL_LINES = 20
+# A wrapper or launcher that ignores --version may start Nuke itself; do not wait on it for long.
+_VERSION_PROBE_TIMEOUT_SECONDS = 10
 
 # Inherited Qt plugins and Python settings can load extensions built for the engine's ABI
 # into Nuke's bundled interpreter. Explicit overrides can reinstate these variables.
@@ -164,6 +169,22 @@ def _select_diagnostics(stdout: _CapturedLog, stderr: _CapturedLog) -> tuple[lis
     return stdout_diagnostics, stderr_diagnostics, omitted
 
 
+def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)  # noqa: S607
+    process.kill()
+    process.wait()
+    _kill_process_group(process)
+
+
+def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
+    # The session outlives its leader, so this also stops a Nuke that a launcher started and left running.
+    # Windows has no equivalent once the launcher has exited.
+    if sys.platform != "win32":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+
 class DirectSubprocessProvider:
     """Runs Nuke as a direct child process. Default provider for local dev."""
 
@@ -178,6 +199,33 @@ class DirectSubprocessProvider:
             subprocess.Popen(cmd, env=env)  # noqa: S603
         except OSError as exc:
             raise NukeLaunchError(str(exc)) from exc
+
+    @staticmethod
+    def version_output(executable_path: str, env: Mapping[str, str]) -> str:
+        """Return what `executable_path --version` prints, or an empty string if it fails."""
+        # A file, not a pipe: a Nuke the launcher started would inherit a pipe and keep the read open.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
+            try:
+                process = subprocess.Popen(  # noqa: S603
+                    [executable_path, "--version"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    env=dict(env),
+                    start_new_session=True,
+                )
+            except OSError:
+                return ""
+            try:
+                returncode = process.wait(timeout=_VERSION_PROBE_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(process)
+                return ""
+            _kill_process_group(process)
+            if returncode != 0:
+                return ""
+            output.seek(0)
+            return output.read()
 
     def submit(self, manifest: JobManifest) -> str:
         handle = str(uuid.uuid4())

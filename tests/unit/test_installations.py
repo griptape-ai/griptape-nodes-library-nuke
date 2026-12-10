@@ -16,6 +16,7 @@ from execution.installations import (
     detect_nuke_major,
     find_installation,
     merged_installations,
+    parse_nuke_version_output,
     resolve_headless_launch,
 )
 
@@ -350,3 +351,36 @@ def test_detect_nuke_major_recognises_only_versioned_nuke_names(
 def test_nuke_installation_roundtrip_includes_annotator_version():
     inst = _inst(annotator_nuke_version=15)
     assert NukeInstallation.from_dict(inst.to_dict()).annotator_nuke_version == 15
+
+
+@pytest.mark.parametrize(
+    ("output", "major"),
+    [
+        pytest.param(
+            "Nuke 17.0v1 64 bit x86_64 (build: Feb 18 2026; revision: 465648)\n"
+            "Nuke17.0 Copyright (c) 2026 The Foundry Visionmongers Ltd. All Rights Reserved.\n",
+            17,
+            id="nuke-17",
+        ),
+        pytest.param(
+            "Nuke 16.0v4 64 bit x86_64 (build: Jun 12 2025; revision: 332282)\n"
+            "Nuke16.0 Copyright (c) 2025 The Foundry Visionmongers Ltd. All Rights Reserved.\n",
+            16,
+            id="nuke-16",
+        ),
+        pytest.param(
+            "Nuke 14.1v8 64 bit x86_64 (build: May 20 2025; revision: 321653)\n"
+            "Nuke14.1 Copyright (c) 2025 The Foundry Visionmongers Ltd. All Rights Reserved.\n",
+            14,
+            id="nuke-14",
+        ),
+        pytest.param("studio launcher 2.3\nNuke 15.1v3 64 bit x86_64\n", 15, id="after-launcher-banner"),
+        pytest.param("Nuke 9.0v8 64 bit\n", 0, id="below-range"),
+        pytest.param("Nuke 31.0v1 64 bit\n", 0, id="above-range"),
+        pytest.param("Nuke17.0 Copyright (c) 2026\n", 0, id="copyright-line-only"),
+        pytest.param("usage: launcher [--version VERSION]\n", 0, id="unrecognised"),
+        pytest.param("", 0, id="empty"),
+    ],
+)
+def test_parse_nuke_version_output_reads_the_major_from_the_version_line(output: str, major: int) -> None:
+    assert parse_nuke_version_output(output) == major
