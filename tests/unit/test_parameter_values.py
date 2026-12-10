@@ -134,7 +134,9 @@ class TestApplyInputs:
     async def test_applied_and_rejected_inputs_are_tracked_separately(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def respond(request: SetParameterValueRequest) -> Any:
             if request.parameter_name == "good":
-                return SetParameterValueResultSuccess(finalized_value=1, data_type="int", result_details="ok")
+                return SetParameterValueResultSuccess(
+                    finalized_value=1, data_type="int", result_details="ok", altered_workflow_state=True
+                )
             return SetParameterValueResultFailure(result_details="rejected: wrong type")
 
         use_engine(monkeypatch, {SetParameterValueRequest: respond})
@@ -153,7 +155,7 @@ class TestApplyInputs:
             monkeypatch,
             {
                 SetParameterValueRequest: SetParameterValueResultSuccess(
-                    finalized_value=None, data_type="ImageUrlArtifact", result_details="ok"
+                    finalized_value=None, data_type="ImageUrlArtifact", result_details="ok", altered_workflow_state=True
                 )
             },
         )
@@ -226,7 +228,7 @@ class TestApplySequenceInputs:
             {
                 ScanSequencesRequest: scan,
                 SetParameterValueRequest: lambda req: SetParameterValueResultSuccess(
-                    finalized_value=req.value, data_type="Sequence", result_details="set"
+                    finalized_value=req.value, data_type="Sequence", result_details="set", altered_workflow_state=True
                 ),
             },
         )
