@@ -3,12 +3,18 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import signal
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from execution.direct import DirectSubprocessProvider
+from execution import direct
+from execution.direct import DirectSubprocessProvider, NukeVersionProbeError
 from execution.installations import resolve_headless_launch
 from execution.provider import JobStatus
 from nuke_runner.manifest import JobManifest
@@ -175,3 +181,114 @@ def test_result_cleans_up_manifest_tempfiles(provider: DirectSubprocessProvider)
     provider.result(handle)
     assert not os.path.exists(manifest_path)
     assert not os.path.exists(out_manifest_path)
+
+
+def _script(path: Path, body: str) -> str:
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell script as the executable")
+
+
+def _stops(pid: int) -> bool:
+    for _ in range(50):
+        # A killed process may linger as a zombie until something reaps it.
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        if not state.stdout.strip().startswith(("S", "R", "D", "T")):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@posix_only
+def test_version_output_returns_what_the_executable_prints(tmp_path: Path) -> None:
+    nuke = _script(tmp_path / "nuke", 'echo "Nuke 17.0v1 64 bit x86_64 $1"; echo "$PROBE_ENV" >&2')
+
+    output = DirectSubprocessProvider.version_output(nuke, {"PROBE_ENV": "from-env"})
+
+    assert output.splitlines() == ["Nuke 17.0v1 64 bit x86_64 --version", "from-env"]
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param('echo "Nuke 17.0v1 64 bit"; exit 23', "exited with code 23", id="exit-code"),
+        pytest.param("kill -TERM $$", f"was stopped by signal {signal.SIGTERM}", id="signal"),
+    ],
+)
+def test_version_output_says_why_the_executable_failed(tmp_path: Path, body: str, reason: str) -> None:
+    nuke = _script(tmp_path / "nuke", body)
+
+    with pytest.raises(NukeVersionProbeError, match=f"^{reason}$"):
+        DirectSubprocessProvider.version_output(nuke, {})
+
+
+@posix_only
+def test_version_output_says_why_the_executable_could_not_start(tmp_path: Path) -> None:
+    nuke = _script(tmp_path / "nuke", "echo unreachable")
+    Path(nuke).chmod(0o644)
+
+    with pytest.raises(NukeVersionProbeError, match="^could not start: Permission denied$"):
+        DirectSubprocessProvider.version_output(nuke, {})
+
+
+@posix_only
+def test_version_output_stops_a_launcher_and_what_it_started_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = tmp_path / "started.pid"
+    launcher = _script(tmp_path / "launcher", f"sleep 30 & echo $! > {started}; wait")
+    monkeypatch.setattr("execution.direct._VERSION_PROBE_TIMEOUT_SECONDS", 1)
+
+    with pytest.raises(NukeVersionProbeError, match="^did not finish within 1 seconds$"):
+        DirectSubprocessProvider.version_output(launcher, {})
+
+    assert _stops(int(started.read_text(encoding="utf-8")))
+
+
+@posix_only
+def test_version_output_stops_what_a_launcher_left_running(tmp_path: Path) -> None:
+    started = tmp_path / "started.pid"
+    launcher = _script(tmp_path / "launcher", f"sleep 30 & echo $! > {started}; echo 'launcher 1.0'")
+
+    assert DirectSubprocessProvider.version_output(launcher, {}) == "launcher 1.0\n"
+
+    assert _stops(int(started.read_text(encoding="utf-8")))
+
+
+@posix_only
+def test_exit_stops_a_probe_still_running_and_what_it_started(tmp_path: Path) -> None:
+    started = tmp_path / "started.pid"
+    launcher = _script(tmp_path / "launcher", f"sleep 30 & echo $! > {started}; wait")
+    errors: list[NukeVersionProbeError] = []
+
+    def run_probe() -> None:
+        try:
+            DirectSubprocessProvider.version_output(launcher, {})
+        except NukeVersionProbeError as exc:
+            errors.append(exc)
+
+    probe = threading.Thread(target=run_probe, daemon=True)
+    probe.start()
+    for _ in range(50):
+        if started.exists() and started.read_text(encoding="utf-8").strip():
+            break
+        time.sleep(0.1)
+
+    direct._stop_live_probes()
+
+    assert _stops(int(started.read_text(encoding="utf-8")))
+    probe.join(5)
+    assert [str(error) for error in errors] == [f"was stopped by signal {signal.SIGKILL}"]
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(2, "No such file or directory"), PermissionError("denied")])
+def test_version_output_reports_an_executable_that_cannot_start(error: OSError) -> None:
+    with (
+        patch("execution.direct.subprocess.Popen", side_effect=error),
+        pytest.raises(NukeVersionProbeError, match="^could not start: "),
+    ):
+        DirectSubprocessProvider.version_output("/opt/nuke", {})

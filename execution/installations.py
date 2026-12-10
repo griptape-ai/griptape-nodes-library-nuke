@@ -8,7 +8,7 @@ import re
 import shlex
 import sys
 from collections.abc import Callable
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import Any
 
 _INSTALLATIONS_SETTING = "nuke.installations"
@@ -41,17 +41,10 @@ def _read_installation_string(settings: dict[str, Any], display_name: str, field
     )
 
 
-def detect_nuke_major(path: PurePath) -> int:
-    """Find a Nuke major version in the executable name or its parents, or return 0."""
-    names = (
-        path.name.lower().removesuffix(".exe"),
-        *(parent.name.lower().removesuffix(".app") for parent in path.parents),
-    )
-    for name in names:
-        match = re.fullmatch(r"nuke([0-9]{2})(?:\.[0-9]+(?:v[0-9]+)?)?", name)
-        if match and 10 <= (major := int(match[1])) <= 30:
-            return major
-    return 0
+def parse_nuke_version_output(output: str) -> int:
+    """Return the Nuke major version from `nuke --version` output, or 0."""
+    match = re.search(r"^Nuke ([0-9]+)\.[0-9]+v[0-9]+\b", output, re.MULTILINE)
+    return major if match and 10 <= (major := int(match[1])) <= 30 else 0
 
 
 class LaunchMode(enum.Enum):
@@ -71,7 +64,6 @@ class NukeInstallation:
     launch_args: str = ""
     env_overrides: dict[str, str] = dataclasses.field(default_factory=dict)
     notes: str = ""
-    annotator_nuke_version: int = 16
 
     @property
     def uses_headless_wrapper(self) -> bool:
@@ -89,7 +81,6 @@ class NukeInstallation:
             launch_args=_read_installation_string(d, display_name, "launch_args"),
             env_overrides=dict(d.get("env_overrides", {})),
             notes=d.get("notes", ""),
-            annotator_nuke_version=int(d.get("annotator_nuke_version", 16)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -100,7 +91,6 @@ class NukeInstallation:
             "launch_args": self.launch_args,
             "env_overrides": self.env_overrides,
             "notes": self.notes,
-            "annotator_nuke_version": self.annotator_nuke_version,
         }
 
 
@@ -211,12 +201,8 @@ def auto_discover_installations() -> list[NukeInstallation]:
 
     installations: list[NukeInstallation] = []
     for exe_path in discover_nuke_executables():
-        path = Path(exe_path)
-        stem = path.stem or exe_path
-        major = detect_nuke_major(path)
-        installations.append(
-            NukeInstallation(display_name=stem, executable_path=exe_path, annotator_nuke_version=major)
-        )
+        stem = Path(exe_path).stem or exe_path
+        installations.append(NukeInstallation(display_name=stem, executable_path=exe_path))
     return installations
 
 

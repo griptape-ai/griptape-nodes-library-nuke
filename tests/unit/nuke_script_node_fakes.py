@@ -4,7 +4,7 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock
 
-from griptape_nodes.exe_types.core_types import Parameter, ParameterMessage
+from griptape_nodes.exe_types.core_types import NodeMessageResult, Parameter, ParameterMessage
 from griptape_nodes.retained_mode.events.config_events import (
     GetConfigValueRequest,
     GetConfigValueResultFailure,
@@ -34,6 +34,14 @@ def answer_config_requests(
     return handle_request
 
 
+def click_open_in_nuke(node: Any) -> NodeMessageResult:
+    """Click Open in Nuke and wait for any version probe it starts."""
+    result = node._open_in_nuke(MagicMock(), MagicMock())
+    if node._version_probe is not None:
+        node._version_probe.join()
+    return result
+
+
 def make_nuke_script_node() -> Any:
     """Create a Nuke Script node without starting the engine."""
     parameters: dict[str, Parameter] = {}
@@ -47,6 +55,10 @@ def make_nuke_script_node() -> Any:
     node._installation_config_error = ParameterMessage(
         name="installation_config_error", variant="error", value="", hide=True
     )
+    node._open_in_nuke_error = ParameterMessage(name="open_in_nuke_error", variant="error", value="", hide=True)
+    node._version_probe = None
+    node._pending_click = None
+    node.emit_parameter_changes = MagicMock()
     node.metadata = {}
     node.parameter_output_values = MagicMock()
     node.name = "NukeScriptNode1"

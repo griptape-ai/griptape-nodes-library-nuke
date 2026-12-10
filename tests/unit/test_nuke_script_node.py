@@ -47,7 +47,7 @@ from nuke_nodes.nuke_script_node import (
 )
 from script_parser.annotation import GriptapeAnnotation
 from script_parser.sidecar import write_sidecar
-from tests.unit.nuke_script_node_fakes import answer_config_requests
+from tests.unit.nuke_script_node_fakes import answer_config_requests, click_open_in_nuke
 from tests.unit.nuke_script_node_fakes import make_nuke_script_node as _make_node
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -942,10 +942,11 @@ class TestRenderOutcomes:
         with (
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
             patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=script_copy.parent),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value="Nuke 16.0v4\n"),
             patch("execution.direct.subprocess.Popen") as launch,
         ):
             engine.handle_request.side_effect = answer_config_requests({})
-            result = render_node._open_in_nuke(MagicMock(), MagicMock())
+            result = click_open_in_nuke(render_node)
 
         assert result.success
         launch.assert_called_once()
@@ -1346,6 +1347,7 @@ def test_panel_license_is_passed_to_each_action_without_writing_it_to_manifests(
     with (
         patch.object(GriptapeNodes, "ConfigManager", side_effect=AssertionError("ConfigManager used")),
         patch.object(GriptapeNodes, "handle_request", side_effect=handle_request),
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value="Nuke 16.0v4\n"),
         patch("execution.direct.subprocess.Popen", side_effect=start_process) as launch,
     ):
         if action == "render":
@@ -1354,8 +1356,7 @@ def test_panel_license_is_passed_to_each_action_without_writing_it_to_manifests(
                 was_successful=True, result_details="Script ran. No outputs were rendered."
             )
         else:
-            button = node._open_in_nuke if action == "open" else node._save_baked_copy
-            result = button(MagicMock(), MagicMock())
+            result = click_open_in_nuke(node) if action == "open" else node._save_baked_copy(MagicMock(), MagicMock())
             assert result.success, result.details
 
     assert secret_requests == [GetSecretValueRequest(key="FOUNDRY_LICENSE", should_error_on_not_found=False)]
@@ -1702,6 +1703,7 @@ def test_explicit_executable_override_bypasses_invalid_installations(tmp_path: P
         patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
         patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
         patch("nuke_nodes.nuke_script_node._start_headless_job") as headless,
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value="Nuke 16.0v4\n"),
         patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.launch_gui") as gui,
     ):
         headless.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0)
@@ -1710,8 +1712,7 @@ def test_explicit_executable_override_bypasses_invalid_installations(tmp_path: P
             assert errors is None
             node.process()
         else:
-            button_callback = node._open_in_nuke if action == "open" else node._save_baked_copy
-            result = button_callback(MagicMock(), MagicMock())
+            result = click_open_in_nuke(node) if action == "open" else node._save_baked_copy(MagicMock(), MagicMock())
             assert result.success, result.details
 
     if action == "open":
