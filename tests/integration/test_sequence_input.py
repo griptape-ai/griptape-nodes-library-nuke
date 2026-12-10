@@ -9,6 +9,7 @@ import subprocess
 import pytest
 
 from execution.direct import DirectSubprocessProvider
+from execution.installations import resolve_headless_launch
 from nuke_runner.manifest import JobManifest, ManifestInput, ManifestOutput
 
 NUKE_EXE = os.environ.get("NUKE_EXECUTABLE")
@@ -78,7 +79,8 @@ def _run(script: str, frames_dir: str, out_dir: pathlib.Path, first: int | None,
         },
         frame_range=[1, LAST_FRAME],
     )
-    provider = DirectSubprocessProvider(nuke_exe=NUKE_EXE, runner_script=RUNNER)
+    launch = resolve_headless_launch(NUKE_EXE, RUNNER, None)
+    provider = DirectSubprocessProvider(launch)
     return provider.result(provider.submit(manifest))
 
 

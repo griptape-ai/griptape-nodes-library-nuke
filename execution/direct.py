@@ -13,7 +13,7 @@ from execution.provider import JobResult, JobStatus
 from nuke_runner.manifest import JobManifest
 
 if TYPE_CHECKING:
-    from execution.installations import NukeInstallation
+    from execution.installations import HeadlessLaunch
 
 _CANCEL_GRACE_SECONDS = 5
 
@@ -41,40 +41,18 @@ _STRIPPED_PYTHON_VARS = ("PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "VIRTUA
 class DirectSubprocessProvider:
     """Runs Nuke as a direct child process. Default provider for local dev."""
 
-    def __init__(
-        self,
-        nuke_exe: str = "",
-        runner_script: str = "",
-        *,
-        installation: NukeInstallation | None = None,
-    ) -> None:
-        if installation is not None and not runner_script:
-            raise ValueError("runner_script must be provided when installation is set")
-        if installation is None and not nuke_exe:
-            raise ValueError("nuke_exe must be provided when installation is not set")
-        self._nuke_exe = nuke_exe
-        self._runner_script = runner_script
-        self._installation = installation
+    def __init__(self, launch: HeadlessLaunch) -> None:
+        self._launch = launch
         self._processes: dict[str, subprocess.Popen[str]] = {}
         self._manifest_paths: dict[str, str] = {}
         self._output_manifest_paths: dict[str, str] = {}
 
-    def _build_cmd(self, manifest_path: str, output_manifest_path: str) -> list[str]:
-        if self._installation is not None:
-            from execution.installations import build_launch_command
-
-            return build_launch_command(self._installation, self._runner_script, manifest_path, output_manifest_path)
-        return [
-            self._nuke_exe,
-            "-t",
-            self._runner_script,
-            "--manifest",
-            manifest_path,
-            "--output-manifest",
-            output_manifest_path,
-        ]
+    @staticmethod
+    def launch_gui(cmd: list[str], env: dict[str, str]) -> None:
+        subprocess.Popen(cmd, env=env)  # noqa: S603
 
     def submit(self, manifest: JobManifest) -> str:
+        self._launch.validate()
         handle = str(uuid.uuid4())
         tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8")
         tmp.write(manifest.to_json())
@@ -88,12 +66,10 @@ class DirectSubprocessProvider:
         # Done before manifest overrides so callers can explicitly set these if needed.
         for _var in (*_STRIPPED_QT_VARS, *_STRIPPED_PYTHON_VARS):
             env.pop(_var, None)
-        if self._installation is not None:
-            env.update(self._installation.env_overrides)
         env.update(manifest.env)
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
         process = subprocess.Popen(
-            self._build_cmd(tmp.name, out_manifest),
+            self._launch.command(tmp.name, out_manifest),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
