@@ -59,6 +59,7 @@ from execution.installations import (
     find_installation,
     list_configured_installations,
     merged_installations,
+    parse_nuke_version_output,
     resolve_headless_launch,
     validate_executable_path,
 )
@@ -136,7 +137,7 @@ def _normalise_license_key(env: Mapping[str, str]) -> dict[str, str]:
 class _NukeLaunchTarget(NamedTuple):
     executable_path: str
     installation: NukeInstallation | None = None
-    detect_annotator_version_from_path: bool = False
+    detect_annotator_version: bool = False
 
     def prepare_headless(self, runner_script: str) -> HeadlessLaunch:
         launch = resolve_headless_launch(self.executable_path, runner_script, self.installation)
@@ -518,17 +519,16 @@ class NukeScriptNode(SuccessFailureNode):
             return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
 
         nuke_path_dirs: list[str] = list(_get_config_value(_NUKE_PATH_SETTING) or [])
-        if target.installation is not None and not target.detect_annotator_version_from_path:
-            nuke_major = target.installation.annotator_nuke_version
-        else:
-            nuke_major = (
-                detect_nuke_major(pathlib.Path(target.executable_path))
-                if target.detect_annotator_version_from_path
-                else 0
-            )
-            if not nuke_major:
-                nuke_major = int(_get_config_value(_ANNOTATOR_NUKE_VERSION_SETTING) or 16)
         env = self._build_env(target.installation)
+        nuke_major = 0
+        if target.installation is not None and not target.detect_annotator_version:
+            nuke_major = target.installation.annotator_nuke_version
+        if not nuke_major and (target.detect_annotator_version or target.installation is not None):
+            nuke_major = parse_nuke_version_output(
+                DirectSubprocessProvider.version_output(target.executable_path, env)
+            ) or detect_nuke_major(pathlib.Path(target.executable_path))
+        if not nuke_major:
+            nuke_major = int(_get_config_value(_ANNOTATOR_NUKE_VERSION_SETTING) or 16)
 
         try:
             plugin_path = get_plugin_path(nuke_major)
@@ -989,14 +989,14 @@ class NukeScriptNode(SuccessFailureNode):
         installation = target.installation
         if installation is not None and not target.executable_path and installation.uses_headless_wrapper:
             return target._replace(
-                executable_path=_get_config_value(_EXECUTABLE_SETTING) or "", detect_annotator_version_from_path=True
+                executable_path=_get_config_value(_EXECUTABLE_SETTING) or "", detect_annotator_version=True
             )
         return target
 
     def _resolve_launch_target(self) -> _NukeLaunchTarget:
         override = self.get_parameter_value("nuke_executable")
         if override:
-            return _NukeLaunchTarget(str(override), detect_annotator_version_from_path=True)
+            return _NukeLaunchTarget(str(override), detect_annotator_version=True)
 
         selected = str(self.get_parameter_value("nuke_installation") or "")
         if selected and selected != "(none configured)":

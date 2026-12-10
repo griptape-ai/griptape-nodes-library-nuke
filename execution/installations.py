@@ -41,6 +41,16 @@ def _read_installation_string(settings: dict[str, Any], display_name: str, field
     )
 
 
+def _supported_major(major: int) -> int:
+    return major if 10 <= major <= 30 else 0
+
+
+def parse_nuke_version_output(output: str) -> int:
+    """Return the Nuke major version from `nuke --version` output, or 0."""
+    match = re.search(r"^Nuke ([0-9]+)\.[0-9]+v[0-9]+\b", output, re.MULTILINE)
+    return _supported_major(int(match[1])) if match else 0
+
+
 def detect_nuke_major(path: PurePath) -> int:
     """Find a Nuke major version in the executable name or its parents, or return 0."""
     names = (
@@ -49,7 +59,7 @@ def detect_nuke_major(path: PurePath) -> int:
     )
     for name in names:
         match = re.fullmatch(r"nuke([0-9]{2})(?:\.[0-9]+(?:v[0-9]+)?)?", name)
-        if match and 10 <= (major := int(match[1])) <= 30:
+        if match and (major := _supported_major(int(match[1]))):
             return major
     return 0
 

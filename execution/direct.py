@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -16,6 +19,8 @@ if TYPE_CHECKING:
     from nuke_runner.manifest import JobManifest
 
 _CANCEL_GRACE_SECONDS = 5
+# A wrapper or launcher that ignores --version may start Nuke itself; do not wait on it for long.
+_VERSION_PROBE_TIMEOUT_SECONDS = 10
 
 # Inherited Qt plugins and Python settings can load extensions built for the engine's ABI
 # into Nuke's bundled interpreter. Explicit overrides can reinstate these variables.
@@ -26,6 +31,22 @@ _STRIPPED_ENV_VARS = frozenset(
 
 def sanitize_nuke_launch_env(base_env: Mapping[str, str], overrides: Mapping[str, str]) -> dict[str, str]:
     return {**{key: value for key, value in base_env.items() if key not in _STRIPPED_ENV_VARS}, **overrides}
+
+
+def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False)  # noqa: S607
+    process.kill()
+    process.wait()
+    _kill_process_group(process)
+
+
+def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
+    # The session outlives its leader, so this also stops a Nuke that a launcher started and left running.
+    # Windows has no equivalent once the launcher has exited.
+    if sys.platform != "win32":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
 
 
 class DirectSubprocessProvider:
@@ -41,6 +62,33 @@ class DirectSubprocessProvider:
     @staticmethod
     def launch_gui(cmd: list[str], env: dict[str, str]) -> None:
         subprocess.Popen(cmd, env=env)  # noqa: S603
+
+    @staticmethod
+    def version_output(executable_path: str, env: Mapping[str, str]) -> str:
+        """Return what `executable_path --version` prints, or an empty string if it fails."""
+        # A file, not a pipe: a Nuke the launcher started would inherit a pipe and keep the read open.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as output:
+            try:
+                process = subprocess.Popen(  # noqa: S603
+                    [executable_path, "--version"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    env=dict(env),
+                    start_new_session=True,
+                )
+            except OSError:
+                return ""
+            try:
+                returncode = process.wait(timeout=_VERSION_PROBE_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(process)
+                return ""
+            _kill_process_group(process)
+            if returncode != 0:
+                return ""
+            output.seek(0)
+            return output.read()
 
     def submit(self, manifest: JobManifest) -> str:
         self._launch.validate()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +12,12 @@ from execution.direct import sanitize_nuke_launch_env
 from nuke_nodes.nuke_script_node import _build_open_in_nuke_launch
 from nuke_runner.manifest import KnobOverride
 from tests.unit.nuke_script_node_fakes import answer_config_requests, make_nuke_script_node
+
+
+@pytest.fixture(autouse=True)
+def version_output() -> Iterator[MagicMock]:
+    with patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value="") as probe:
+        yield probe
 
 
 @pytest.mark.parametrize(
@@ -102,6 +109,77 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
     assert "QT_QPA_PLATFORM" not in env
     launch.return_value.wait.assert_not_called()
     launch.return_value.communicate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("installation", "probe_output", "expected_major", "probed"),
+    [
+        pytest.param(None, "Nuke 14.1v8 64 bit x86_64\n", 14, True, id="override-reported-version-beats-path"),
+        pytest.param(None, "", 17, True, id="override-unrecognised-output-uses-path"),
+        pytest.param(
+            {"executable_path": "INSTALL", "annotator_nuke_version": 0},
+            "Nuke 17.0v1 64 bit x86_64\n",
+            17,
+            True,
+            id="unknown-installation-version-uses-reported",
+        ),
+        pytest.param(
+            {"executable_path": "INSTALL", "annotator_nuke_version": 0},
+            "",
+            15,
+            True,
+            id="unknown-installation-version-unreported-uses-setting",
+        ),
+        pytest.param(
+            {"executable_path": "INSTALL", "annotator_nuke_version": 14},
+            "Nuke 17.0v1 64 bit x86_64\n",
+            14,
+            False,
+            id="installation-version-is-not-probed",
+        ),
+    ],
+)
+def test_open_in_nuke_prefers_the_version_the_executable_reports(
+    tmp_path: Path,
+    version_output: MagicMock,
+    installation: dict[str, object] | None,
+    probe_output: str,
+    expected_major: int,
+    probed: bool,
+) -> None:
+    script = tmp_path / "comp.nk"
+    executable = tmp_path / "Nuke17.0.exe"
+    unversioned = tmp_path / "studio-nuke"
+    for path in (script, executable, unversioned):
+        path.touch()
+    version_output.return_value = probe_output
+    node = make_nuke_script_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script),
+        "nuke_installation": "Studio" if installation else "",
+        "nuke_executable": "" if installation else str(executable),
+    }.get
+    installations = (
+        {"Studio": {**installation, "executable_path": str(unversioned)}} if installation is not None else {}
+    )
+    config = {"nuke.annotator_nuke_version": 15, "nuke.installations": installations}
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("execution.installations.auto_discover_installations", return_value=[]),
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path) as get_plugin,
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests(config)
+
+        result = node._open_in_nuke(MagicMock(), MagicMock())
+
+    assert result.success, result.details
+    get_plugin.assert_called_once_with(expected_major)
+    if probed:
+        version_output.assert_called_once()
+        assert version_output.call_args.args[0] == launch.call_args.args[0][0]
+    else:
+        version_output.assert_not_called()
 
 
 def test_open_in_nuke_reports_a_missing_override_with_valid_fallbacks(tmp_path: Path) -> None:

@@ -3,6 +3,9 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -175,3 +178,67 @@ def test_result_cleans_up_manifest_tempfiles(provider: DirectSubprocessProvider)
     provider.result(handle)
     assert not os.path.exists(manifest_path)
     assert not os.path.exists(out_manifest_path)
+
+
+def _script(path: Path, body: str) -> str:
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="uses a POSIX shell script as the executable")
+
+
+def _stops(pid: int) -> bool:
+    for _ in range(50):
+        # A killed process may linger as a zombie until something reaps it.
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        if not state.stdout.strip().startswith(("S", "R", "D", "T")):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+@posix_only
+def test_version_output_returns_what_the_executable_prints(tmp_path: Path) -> None:
+    nuke = _script(tmp_path / "nuke", 'echo "Nuke 17.0v1 64 bit x86_64 $1"; echo "$PROBE_ENV" >&2')
+
+    output = DirectSubprocessProvider.version_output(nuke, {"PROBE_ENV": "from-env"})
+
+    assert output.splitlines() == ["Nuke 17.0v1 64 bit x86_64 --version", "from-env"]
+
+
+@posix_only
+def test_version_output_is_empty_when_the_executable_fails(tmp_path: Path) -> None:
+    nuke = _script(tmp_path / "nuke", 'echo "Nuke 17.0v1 64 bit"; exit 1')
+
+    assert DirectSubprocessProvider.version_output(nuke, {}) == ""
+
+
+@posix_only
+def test_version_output_stops_a_launcher_and_what_it_started_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = tmp_path / "started.pid"
+    launcher = _script(tmp_path / "launcher", f"sleep 30 & echo $! > {started}; wait")
+    monkeypatch.setattr("execution.direct._VERSION_PROBE_TIMEOUT_SECONDS", 1)
+
+    assert DirectSubprocessProvider.version_output(launcher, {}) == ""
+
+    assert _stops(int(started.read_text(encoding="utf-8")))
+
+
+@posix_only
+def test_version_output_stops_what_a_launcher_left_running(tmp_path: Path) -> None:
+    started = tmp_path / "started.pid"
+    launcher = _script(tmp_path / "launcher", f"sleep 30 & echo $! > {started}; echo 'launcher 1.0'")
+
+    assert DirectSubprocessProvider.version_output(launcher, {}) == "launcher 1.0\n"
+
+    assert _stops(int(started.read_text(encoding="utf-8")))
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("missing"), PermissionError("denied")])
+def test_version_output_is_empty_when_the_executable_cannot_start(error: OSError) -> None:
+    with patch("execution.direct.subprocess.Popen", side_effect=error):
+        assert DirectSubprocessProvider.version_output("/opt/nuke", {}) == ""

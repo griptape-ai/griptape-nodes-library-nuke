@@ -942,6 +942,7 @@ class TestRenderOutcomes:
         with (
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
             patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=script_copy.parent),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value=""),
             patch("execution.direct.subprocess.Popen") as launch,
         ):
             engine.handle_request.side_effect = answer_config_requests({})

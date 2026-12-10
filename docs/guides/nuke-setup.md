@@ -100,7 +100,7 @@ Set these alongside `installations` in the same config file.
 | `nuke.executable` | Absolute path to the fallback Nuke program. See [Choosing which Nuke runs](#choosing-which-nuke-runs). |
 | `nuke.env` | Environment variables for every Nuke run. An installation's `env_overrides` win over these. |
 | `nuke.nuke_path` | Extra folders for `NUKE_PATH`, the list of folders where Nuke looks for plugins and gizmos. When this list is not empty, renders and baked copies use it in place of the `NUKE_PATH` from your environment. **Open in Nuke** puts them after the Annotator's own folder and before your environment's `NUKE_PATH`. |
-| `nuke.annotator_nuke_version` | The Annotator major for a global launch with no selected installation, or when path-based detection finds no version for an override or a wrapper fallback. Default 16. |
+| `nuke.annotator_nuke_version` | The Annotator major for a global launch with no selected installation, or when neither `--version` nor the path gives a version. Default 16. |
 
 ## Foundry licence
 
@@ -123,4 +123,4 @@ If a workflow or Engine Setting uses a relative executable path for a direct lau
 2. The selected **Nuke Version**. Renders and baked copies use the installation's launch mode. **Open in Nuke** launches its executable directly when configured. A configured path that cannot be used is reported as an error.
 3. The `nuke.executable` Engine Setting, when no installation is selected. **Open in Nuke** also uses this executable when the selected Rez or explicit custom entry omits its executable path. In that case the selected installation's `env_overrides` take precedence over `nuke.env`. Renders and baked copies still use the wrapper.
 
-For an override, a wrapper's GUI fallback, or an auto-discovered installation, **Open in Nuke** looks for a versioned Nuke name in the executable first, such as `Nuke17.0.exe`, then in the nearest matching parent folder, such as `Nuke15.1v3` or `Nuke16.0v7.app`. It accepts major versions from 10 to 30. If an override or wrapper fallback path has no matching name, it uses `nuke.annotator_nuke_version`.
+For an override or a wrapper's GUI fallback, **Open in Nuke** runs the executable with `--version` and reads the major version from the `Nuke 17.0v1 ...` line it prints. If that fails, times out after 10 seconds, or prints no such line, it looks for a versioned Nuke name in the executable, such as `Nuke17.0.exe`, then in the nearest matching parent folder, such as `Nuke15.1v3` or `Nuke16.0v7.app`. An installation the library finds takes its version from the path. If the path has none, or a configured installation sets `annotator_nuke_version` to `0`, **Open in Nuke** asks the executable the same way. It accepts major versions from 10 to 30. If neither gives a version, it uses `nuke.annotator_nuke_version`.
