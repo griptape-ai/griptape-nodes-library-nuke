@@ -48,6 +48,7 @@ _KNOWN_SITUATIONS = frozenset(
         "save_failed_workflow",
         "save_temp_file",
         "save_workflow_backup",
+        "save_artifact_provenance",
         # Reviewed by reading their macros (both resolve under {outputs}, which the publisher already
         # redirects), but not yet covered end to end in the canary bundle.
         "save_file_sequence",
@@ -65,6 +66,7 @@ _KNOWN_DIRECTORIES = frozenset(
         "griptape-nodes-previews",
         "griptape-nodes-metadata",
         "griptape-nodes-thumbnails",
+        "griptape-nodes-provenance",
     }
 )
 
@@ -79,7 +81,7 @@ _KNOWN_BUILTIN_VARIABLES = frozenset(
     }
 )
 
-_KNOWN_SCHEMA_VERSION = "1.0.0"
+_KNOWN_SCHEMA_VERSION = "1.1.0"
 
 _OVERRIDE_GUIDANCE = (
     "Decide whether the change needs an override in _customize_project_yml in "
@@ -284,6 +286,7 @@ _SCRIPT_ANCHORED_DIRECTORY_MACROS = {
     "griptape-nodes-previews": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/previews",
     "griptape-nodes-metadata": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/metadata",
     "griptape-nodes-thumbnails": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/thumbnails",
+    "griptape-nodes-provenance": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/provenance",
 }
 
 # Stands in for a directory the customized project.yml never defined, so a name that went missing

@@ -82,6 +82,7 @@ SCRIPT_ANCHORED_DIRECTORIES = {
     "griptape-nodes-previews": f"{GRIPTAPE_RUN_DIR_NAME}/previews",
     "griptape-nodes-metadata": f"{GRIPTAPE_RUN_DIR_NAME}/metadata",
     "griptape-nodes-thumbnails": f"{GRIPTAPE_RUN_DIR_NAME}/thumbnails",
+    "griptape-nodes-provenance": f"{GRIPTAPE_RUN_DIR_NAME}/provenance",
 }
 
 
