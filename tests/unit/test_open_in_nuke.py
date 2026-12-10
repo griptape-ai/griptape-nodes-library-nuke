@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from execution.direct import sanitize_nuke_launch_env
+from nuke_nodes import nuke_script_node
 from nuke_nodes.nuke_script_node import _build_open_in_nuke_launch
 from nuke_runner.manifest import KnobOverride
-from tests.unit.nuke_script_node_fakes import answer_config_requests, make_nuke_script_node
+from tests.unit.nuke_script_node_fakes import answer_config_requests, click_open_in_nuke, make_nuke_script_node
+
+
+@pytest.fixture(autouse=True)
+def _no_cached_versions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(nuke_script_node, "_nuke_majors", {})
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +96,7 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
     ):
         engine.handle_request.side_effect = answer_config_requests(config)
 
-        result = node._open_in_nuke(MagicMock(), MagicMock())
+        result = click_open_in_nuke(node)
 
     assert result.success, result.details
     launch.assert_called_once()
@@ -151,18 +160,176 @@ def test_open_in_nuke_uses_the_version_the_executable_reports(
     ):
         engine.handle_request.side_effect = answer_config_requests({"nuke.installations": installations})
 
-        result = node._open_in_nuke(MagicMock(), MagicMock())
+        result = click_open_in_nuke(node)
 
     version_output.assert_called_once()
     assert version_output.call_args.args[0] == str(executable)
+    assert result.success, result.details
     if expected_major is None:
-        assert not result.success
-        assert f"`{executable} --version`" in result.details
+        assert f"`{executable} --version`" in node._open_in_nuke_error.value
+        assert not node._open_in_nuke_error.hide
         launch.assert_not_called()
         get_plugin.assert_not_called()
     else:
-        assert result.success, result.details
+        assert node._open_in_nuke_error.hide
         get_plugin.assert_called_once_with(expected_major)
+
+
+def _open_in_nuke_node(tmp_path: Path) -> tuple[Any, Path]:
+    script = tmp_path / "comp.nk"
+    executable = tmp_path / "Nuke"
+    for path in (script, executable):
+        path.touch()
+    node = make_nuke_script_node()
+    node.get_parameter_value.side_effect = {"script_path": str(script), "nuke_executable": str(executable)}.get
+    return node, executable
+
+
+def test_open_in_nuke_reuses_the_version_until_the_executable_changes(
+    tmp_path: Path, version_output: MagicMock
+) -> None:
+    node, executable = _open_in_nuke_node(tmp_path)
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path) as get_plugin,
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+
+        click_open_in_nuke(node)
+        node._version_probe = None
+        cached = node._open_in_nuke(MagicMock(), MagicMock())
+        assert node._version_probe is None
+        assert launch.call_count == 2
+        assert version_output.call_count == 1
+
+        stat = executable.stat()
+        os.utime(executable, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        version_output.return_value = "Nuke 17.0v1 64 bit\n"
+        click_open_in_nuke(node)
+
+    assert cached.success, cached.details
+    assert "Nuke is open" in cached.details
+    assert version_output.call_count == 2
+    assert launch.call_count == 3
+    assert [c.args[0] for c in get_plugin.call_args_list] == [15, 15, 17]
+
+
+def test_open_in_nuke_does_not_retry_a_version_it_could_not_read(tmp_path: Path, version_output: MagicMock) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    version_output.return_value = ""
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        click_open_in_nuke(node)
+        version_output.return_value = "Nuke 15.1v3 64 bit\n"
+        with patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path):
+            click_open_in_nuke(node)
+
+    assert version_output.call_count == 2
+    launch.assert_called_once()
+    assert node._open_in_nuke_error.hide
+
+
+def test_open_in_nuke_returns_before_the_version_probe_finishes(tmp_path: Path, version_output: MagicMock) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    answer = threading.Event()
+    version_output.side_effect = lambda *_: answer.wait(5) and "Nuke 15.1v3 64 bit\n"
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+
+        first = node._open_in_nuke(MagicMock(), MagicMock())
+        second = node._open_in_nuke(MagicMock(), MagicMock())
+        launch.assert_not_called()
+        answer.set()
+        node._version_probe.join()
+
+    assert first.success, first.details
+    assert not second.success
+    assert "still asking Nuke for its version" in second.details
+    version_output.assert_called_once()
+    launch.assert_called_once()
+
+
+async def test_open_in_nuke_shows_a_probe_error_from_the_engine_loop(tmp_path: Path, version_output: MagicMock) -> None:
+    node, executable = _open_in_nuke_node(tmp_path)
+    version_output.return_value = ""
+    loop = asyncio.get_running_loop()
+    shown = asyncio.Event()
+    emitted_on: list[int] = []
+
+    def emit() -> None:
+        emitted_on.append(threading.get_ident())
+        shown.set()
+
+    node.emit_parameter_changes.side_effect = emit
+    with patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine:
+        engine.handle_request.side_effect = answer_config_requests({})
+        node._open_in_nuke(MagicMock(), MagicMock())
+        await asyncio.wait_for(shown.wait(), 5)
+
+    assert loop.is_running()
+    assert emitted_on == [threading.get_ident()]
+    assert f"`{executable} --version`" in node._open_in_nuke_error.value
+    assert not node._open_in_nuke_error.hide
+
+
+def test_open_in_nuke_shows_an_error_the_probe_thread_raises(tmp_path: Path, version_output: MagicMock) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    version_output.side_effect = UnicodeEncodeError("utf-8", "", 0, 1, "surrogates not allowed")
+    with patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine:
+        engine.handle_request.side_effect = answer_config_requests({})
+        result = click_open_in_nuke(node)
+
+    assert result.success, result.details
+    assert "Open in Nuke failed: " in node._open_in_nuke_error.value
+    assert "surrogates not allowed" in node._open_in_nuke_error.value
+
+
+def test_refresh_ui_forgets_probed_versions(tmp_path: Path, version_output: MagicMock) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("execution.direct.subprocess.Popen"),
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        click_open_in_nuke(node)
+        with (
+            patch.object(node, "_refresh_installation_choices"),
+            patch.object(node, "_existing_script_path", return_value=None),
+        ):
+            node._on_refresh_ui(MagicMock(), MagicMock())
+        click_open_in_nuke(node)
+
+    assert version_output.call_count == 2
+
+
+def test_refresh_ui_during_a_probe_discards_its_version(tmp_path: Path, version_output: MagicMock) -> None:
+    node, _ = _open_in_nuke_node(tmp_path)
+    answer = threading.Event()
+    version_output.side_effect = lambda *_: answer.wait(5) and "Nuke 15.1v3 64 bit\n"
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("execution.direct.subprocess.Popen"),
+        patch.object(node, "_refresh_installation_choices"),
+        patch.object(node, "_existing_script_path", return_value=None),
+    ):
+        engine.handle_request.side_effect = answer_config_requests({})
+        node._open_in_nuke(MagicMock(), MagicMock())
+        node._on_refresh_ui(MagicMock(), MagicMock())
+        answer.set()
+        node._version_probe.join()
+        click_open_in_nuke(node)
+
+    assert version_output.call_count == 2
 
 
 def test_open_in_nuke_reports_a_missing_override_with_valid_fallbacks(tmp_path: Path) -> None:
@@ -223,7 +390,7 @@ def test_open_in_nuke_keeps_wrapper_environment_and_uses_the_fallback_executable
     ):
         engine.handle_request.side_effect = answer_config_requests(config)
 
-        result = node._open_in_nuke(MagicMock(), MagicMock())
+        result = click_open_in_nuke(node)
 
     assert result.success, result.details
     launch.assert_called_once()
@@ -258,10 +425,10 @@ def test_open_in_nuke_reports_an_error_when_the_fallback_executable_reports_no_v
     ):
         engine.handle_request.side_effect = answer_config_requests(config)
 
-        result = node._open_in_nuke(MagicMock(), MagicMock())
+        result = click_open_in_nuke(node)
 
-    assert not result.success
-    assert f"`{fallback} --version`" in result.details
+    assert result.success, result.details
+    assert f"`{fallback} --version`" in node._open_in_nuke_error.value
     launch.assert_not_called()
 
 
