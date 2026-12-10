@@ -42,6 +42,7 @@ from griptape_nodes.retained_mode.events.os_events import (
     WriteFileResultSuccess,
 )
 from griptape_nodes.retained_mode.events.project_events import GetPathForMacroRequest, GetPathForMacroResultSuccess
+from griptape_nodes.retained_mode.events.secrets_events import GetSecretValueRequest, GetSecretValueResultSuccess
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 from griptape_nodes.retained_mode.variable_types import VariableScope
 from griptape_nodes.traits.button import Button, ButtonDetailsMessagePayload
@@ -49,7 +50,7 @@ from griptape_nodes.traits.file_system_picker import FileSystemPicker
 from griptape_nodes.traits.options import Options
 from griptape_nodes.traits.slider import Slider
 
-from execution.direct import _STRIPPED_PYTHON_VARS, _STRIPPED_QT_VARS, DirectSubprocessProvider
+from execution.direct import DirectSubprocessProvider, sanitize_nuke_launch_env
 from execution.installations import (
     HeadlessLaunch,
     NukeInstallation,
@@ -82,6 +83,7 @@ _BAKE_RUNNER_SCRIPT = os.path.normpath(os.path.join(os.path.dirname(__file__), "
 _DEFAULT_FRAME = 1001
 _SEQUENCE_OUTPUT_FRAME_PATTERN = "frame_####.png"
 _NODE_OUTPUT_SITUATION = "save_node_output"
+_FOUNDRY_LICENSE_VAR = "foundry_LICENSE"
 _MAX_LOG_EVENTS = 100
 _FAILURE_LOG_LINES = 5
 _MAX_LOG_LINE_LENGTH = 500
@@ -122,6 +124,13 @@ class _SidecarState(NamedTuple):
 
 class _RenderPublicationError(RuntimeError):
     pass
+
+
+def _normalise_license_key(env: Mapping[str, str]) -> dict[str, str]:
+    return {
+        _FOUNDRY_LICENSE_VAR if key.upper() == _FOUNDRY_LICENSE_VAR.upper() else key: value
+        for key, value in env.items()
+    }
 
 
 class _NukeLaunchTarget(NamedTuple):
@@ -308,20 +317,8 @@ for o in data.get("knob_overrides", []):
 """
 
 
-def _sanitize_nuke_launch_env(base_env: Mapping[str, str], env_overrides: Mapping[str, str]) -> dict[str, str]:
-    """Return base_env minus the vars that would shadow Nuke's own Qt and interpreter, plus overrides."""
-    # The GUI counterpart of what DirectSubprocessProvider.submit does for `nuke -t`:
-    # the engine runs in a 3.12 venv, Nuke runs its own 3.10/3.11, and a leaked
-    # PYTHONPATH puts mismatched-ABI extensions ahead of Nuke's -- which takes the whole
-    # app down rather than failing a single headless job.  Overrides are applied *after*
-    # the strip, matching direct.py, so an installation can still set these deliberately.
-    env = {k: v for k, v in base_env.items() if k not in (*_STRIPPED_QT_VARS, *_STRIPPED_PYTHON_VARS)}
-    env.update(env_overrides)
-    return env
-
-
-def _start_headless_job(launch: HeadlessLaunch, manifest: JobManifest) -> JobResult:
-    provider = DirectSubprocessProvider(launch)
+def _start_headless_job(launch: HeadlessLaunch, manifest: JobManifest, *, env: dict[str, str]) -> JobResult:
+    provider = DirectSubprocessProvider(launch, env=env)
     return provider.result(provider.submit(manifest))
 
 
@@ -531,7 +528,7 @@ class NukeScriptNode(SuccessFailureNode):
             )
             if not nuke_major:
                 nuke_major = int(_get_config_value(_ANNOTATOR_NUKE_VERSION_SETTING) or 16)
-        env = _sanitize_nuke_launch_env(os.environ, self._build_env(target.installation))
+        env = self._build_env(target.installation)
 
         try:
             plugin_path = get_plugin_path(nuke_major)
@@ -960,20 +957,32 @@ class NukeScriptNode(SuccessFailureNode):
         return result.final_file_path
 
     def _build_env(self, installation: NukeInstallation | None) -> dict[str, str]:
-        """Merge global env settings, installation overrides, and foundry_LICENSE from os.environ."""
         global_env: dict[str, str] = _get_config_value(_ENV_SETTING) or {}
-        install_env: dict[str, str] = installation.env_overrides if installation else {}
-        env = {**global_env, **install_env}
-        if fl := os.environ.get("foundry_LICENSE"):
-            env.setdefault("foundry_LICENSE", fl)
+        install_env = installation.env_overrides if installation else {}
+        inherited = os.environ.copy()
+        if os.name == "nt":
+            inherited = _normalise_license_key(inherited)
+            global_env = _normalise_license_key(global_env)
+            install_env = _normalise_license_key(install_env)
+        env = sanitize_nuke_launch_env(inherited, {**global_env, **install_env})
+        if _FOUNDRY_LICENSE_VAR not in env:
+            result = GriptapeNodes.handle_request(
+                GetSecretValueRequest(key=_FOUNDRY_LICENSE_VAR.upper(), should_error_on_not_found=False)
+            )
+            if result.succeeded() and isinstance(result, GetSecretValueResultSuccess):
+                value = result.value
+                if isinstance(value, str) and value:
+                    env[_FOUNDRY_LICENSE_VAR] = value
         return env
 
-    def _build_headless_env(self, target: _NukeLaunchTarget) -> dict[str, str]:
+    def _prepare_headless(self, target: _NukeLaunchTarget, runner: str) -> tuple[HeadlessLaunch, dict[str, str]]:
+        launch = target.prepare_headless(runner)
         env = self._build_env(target.installation)
         nuke_path_dirs: list[str] = _get_config_value(_NUKE_PATH_SETTING) or []
         if nuke_path_dirs:
             env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
-        return env
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        return launch, env
 
     def _resolve_gui_launch_target(self) -> _NukeLaunchTarget:
         target = self._resolve_launch_target()
@@ -1073,11 +1082,10 @@ class NukeScriptNode(SuccessFailureNode):
 
         try:
             target = self._resolve_launch_target()
-            launch = target.prepare_headless(_BAKE_RUNNER_SCRIPT)
+            launch, env = self._prepare_headless(target, _BAKE_RUNNER_SCRIPT)
         except (ValueError, OSError, NotImplementedError) as exc:
             return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
 
-        env = self._build_headless_env(target)
         inputs: dict[str, ManifestInput] = {}
         for ann in sidecar.annotations:
             if ann.role == "input":
@@ -1123,10 +1131,9 @@ class NukeScriptNode(SuccessFailureNode):
             inputs=inputs,
             outputs=outputs,
             knob_overrides=knob_overrides,
-            env=env,
             bake_output_path=str(baked_path),
         )
-        result = _start_headless_job(launch, manifest)
+        result = _start_headless_job(launch, manifest, env=env)
         if result.return_code != 0:
             log_tail = "\n".join(result.log[-10:]) if result.log else "(no output)"
             return NodeMessageResult(
@@ -1284,14 +1291,13 @@ class NukeScriptNode(SuccessFailureNode):
 
         try:
             target = self._resolve_launch_target()
-            launch = target.prepare_headless(_RUNNER_SCRIPT)
+            launch, env = self._prepare_headless(target, _RUNNER_SCRIPT)
         except (ValueError, OSError, NotImplementedError) as exc:
             self._report_render_failure(str(exc))
             return
 
         frame_start = _parse_frame(self.get_parameter_value("frame_start"))
         frame_end = _parse_frame(self.get_parameter_value("frame_end"))
-        env = self._build_headless_env(target)
 
         inputs: dict[str, ManifestInput] = {}
         outputs: dict[str, ManifestOutput] = {}
@@ -1362,10 +1368,9 @@ class NukeScriptNode(SuccessFailureNode):
                 outputs=outputs,
                 knob_overrides=knob_overrides,
                 frame_range=[frame_start, frame_end],
-                env=env,
                 empty_sidecar_is_error=empty_sidecar_is_error,
             )
-            result = _start_headless_job(launch, manifest)
+            result = _start_headless_job(launch, manifest, env=env)
 
             self._forward_runner_logs(result)
             if result.return_code != 0:

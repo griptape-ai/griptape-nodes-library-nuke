@@ -14,10 +14,8 @@ from execution.provider import JobStatus
 from nuke_runner.manifest import JobManifest
 
 
-def _make_manifest(**kwargs: object) -> JobManifest:
-    defaults: dict[str, object] = {"script": "/path/to/comp.nk"}
-    defaults.update(kwargs)
-    return JobManifest(**defaults)  # type: ignore[arg-type]
+def _make_manifest() -> JobManifest:
+    return JobManifest(script="/path/to/comp.nk")
 
 
 @pytest.fixture
@@ -30,7 +28,8 @@ def nuke_executable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def provider(nuke_executable: Path) -> DirectSubprocessProvider:
-    return DirectSubprocessProvider(resolve_headless_launch(str(nuke_executable), "/opt/runner.py", None))
+    launch = resolve_headless_launch(str(nuke_executable), "/opt/runner.py", None)
+    return DirectSubprocessProvider(launch, env={})
 
 
 def _mock_process(poll_return: int | None = None, communicate_stdout: str = "") -> MagicMock:
@@ -40,6 +39,12 @@ def _mock_process(poll_return: int | None = None, communicate_stdout: str = "") 
     proc.returncode = poll_return if poll_return is not None else 0
     proc.stderr = iter([])
     return proc
+
+
+def test_provider_requires_an_explicit_child_environment(nuke_executable: Path) -> None:
+    launch = resolve_headless_launch(str(nuke_executable), "runner.py", None)
+    with pytest.raises(TypeError, match="env"):
+        DirectSubprocessProvider(launch)  # pyright: ignore[reportCallIssue]
 
 
 def test_submit_spawns_nuke_with_correct_args(provider: DirectSubprocessProvider, nuke_executable: Path) -> None:
@@ -58,43 +63,24 @@ def test_submit_spawns_nuke_with_correct_args(provider: DirectSubprocessProvider
     assert handle  # non-empty UUID string
 
 
-def test_submit_writes_manifest_env_into_subprocess_env(provider: DirectSubprocessProvider) -> None:
-    manifest = _make_manifest(env={"foundry_LICENSE": "4101@lic.studio.com", "OCIO": "/ocio/config"})
-    with patch("execution.direct.subprocess.Popen") as mock_popen:
-        mock_popen.return_value = _mock_process()
-        provider.submit(manifest)
+def test_submit_passes_environment_without_serialising_it_and_keeps_the_license_in_stderr(
+    nuke_executable: Path,
+) -> None:
+    launch = resolve_headless_launch(str(nuke_executable), "runner.py", None)
+    env = {"foundry_LICENSE": "4101@licence.example", "OCIO": "/ocio/config"}
+    provider = DirectSubprocessProvider(launch, env=env)
+    process = _mock_process(poll_return=2)
+    diagnostic = "Licence lookup failed for 4101@licence.example"
+    process.communicate.return_value = ("", diagnostic)
+    with patch("execution.direct.subprocess.Popen", return_value=process) as start:
+        handle = provider.submit(_make_manifest())
+    argv = start.call_args.args[0]
+    payload = json.loads(Path(argv[argv.index("--manifest") + 1]).read_text(encoding="utf-8"))
+    result = provider.result(handle)
 
-    env_kwarg = mock_popen.call_args[1]["env"]
-    assert env_kwarg["foundry_LICENSE"] == "4101@lic.studio.com"
-    assert env_kwarg["OCIO"] == "/ocio/config"
-
-
-def test_submit_strips_engine_python_vars_from_nuke_env(monkeypatch, provider: DirectSubprocessProvider) -> None:
-    """The engine's 3.12 venv must not shadow Nuke's own bundled interpreter."""
-    monkeypatch.setenv("PYTHONPATH", "/engine/.venv/lib/python3.12/site-packages")
-    monkeypatch.setenv("PYTHONHOME", "/engine/.venv")
-    monkeypatch.setenv("PYTHONEXECUTABLE", "/engine/.venv/bin/python")
-    monkeypatch.setenv("VIRTUAL_ENV", "/engine/.venv")
-
-    with patch("execution.direct.subprocess.Popen") as mock_popen:
-        mock_popen.return_value = _mock_process()
-        provider.submit(_make_manifest())
-
-    env_kwarg = mock_popen.call_args[1]["env"]
-    for key in ("PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE", "VIRTUAL_ENV"):
-        assert key not in env_kwarg
-
-
-def test_submit_lets_manifest_env_reinstate_a_stripped_var(monkeypatch, provider: DirectSubprocessProvider) -> None:
-    """Stripping happens before overrides, so a caller can still set these deliberately."""
-    monkeypatch.setenv("PYTHONPATH", "/engine/.venv/lib/python3.12/site-packages")
-
-    manifest = _make_manifest(env={"PYTHONPATH": "/studio/nuke/pythonpath"})
-    with patch("execution.direct.subprocess.Popen") as mock_popen:
-        mock_popen.return_value = _mock_process()
-        provider.submit(manifest)
-
-    assert mock_popen.call_args[1]["env"]["PYTHONPATH"] == "/studio/nuke/pythonpath"
+    assert start.call_args.kwargs["env"] == env
+    assert "env" not in payload
+    assert result.log == [diagnostic]
 
 
 def test_submit_returns_unique_handles_per_call(provider: DirectSubprocessProvider) -> None:

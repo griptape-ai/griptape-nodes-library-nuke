@@ -7,7 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from nuke_nodes.nuke_script_node import _build_open_in_nuke_launch, _sanitize_nuke_launch_env
+from execution.direct import sanitize_nuke_launch_env
+from nuke_nodes.nuke_script_node import _build_open_in_nuke_launch
 from nuke_runner.manifest import KnobOverride
 from tests.unit.nuke_script_node_fakes import answer_config_requests, make_nuke_script_node
 
@@ -30,6 +31,7 @@ from tests.unit.nuke_script_node_fakes import answer_config_requests, make_nuke_
 )
 def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     launch_mode: str | None,
     override_path: str | None,
     expected_major: int,
@@ -44,6 +46,12 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
         override.parent.mkdir()
         override.touch()
     annotator = tmp_path / "annotator"
+    plugin = tmp_path / "plugins"
+    inherited = tmp_path / "inherited"
+    monkeypatch.setenv("NUKE_PATH", str(inherited))
+    monkeypatch.setenv("foundry_LICENSE", "test-license")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    monkeypatch.delenv("NUKE_TEST_STUDIO_ONLY", raising=False)
 
     node = make_nuke_script_node()
     node.get_parameter_value.side_effect = {
@@ -55,6 +63,7 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
         "nuke.executable": str(global_exe),
         "nuke.annotator_nuke_version": 15,
         "nuke.env": {"NUKE_TEST_PROFILE": "global"},
+        "nuke.nuke_path": [str(plugin)],
         "nuke.installations": {
             "Studio Nuke": {
                 "executable_path": str(installation_exe),
@@ -88,6 +97,9 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
     using_installation = launch_mode is not None and override is None
     assert env["NUKE_TEST_PROFILE"] == ("studio" if using_installation else "global")
     assert env.get("NUKE_TEST_STUDIO_ONLY") == ("enabled" if using_installation else None)
+    assert env["foundry_LICENSE"] == "test-license"
+    assert env["NUKE_PATH"].split(os.pathsep) == [annotator.as_posix(), str(plugin), str(inherited)]
+    assert "QT_QPA_PLATFORM" not in env
     launch.return_value.wait.assert_not_called()
     launch.return_value.communicate.assert_not_called()
 
@@ -302,29 +314,29 @@ class TestSanitizeNukeLaunchEnv:
             "PYTHONEXECUTABLE": "/opt/venvs/engine/bin/python",
             "VIRTUAL_ENV": "/opt/venvs/engine",
         }
-        env = _sanitize_nuke_launch_env(base, {})
+        env = sanitize_nuke_launch_env(base, {})
         for key in base:
             assert key not in env
 
     def test_strips_qt_plugin_paths(self) -> None:
         base = {"QT_PLUGIN_PATH": "/opt/venvs/engine/lib/cv2/plugins", "QT_QPA_PLATFORM_PLUGIN_PATH": "/opt/plugins"}
-        env = _sanitize_nuke_launch_env(base, {})
+        env = sanitize_nuke_launch_env(base, {})
         for key in base:
             assert key not in env
 
     def test_preserves_unrelated_vars(self) -> None:
         base = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/opt/nuke/lib", "foundry_LICENSE": "set-by-secrets-panel"}
-        env = _sanitize_nuke_launch_env(base, {})
+        env = sanitize_nuke_launch_env(base, {})
         for key, value in base.items():
             assert env[key] == value
 
     def test_overrides_win_over_the_strip(self) -> None:
         """The ordering guarantee: an installation can deliberately reinstate a stripped var."""
-        env = _sanitize_nuke_launch_env({"PYTHONPATH": "/leaked"}, {"PYTHONPATH": "/deliberate/site-packages"})
+        env = sanitize_nuke_launch_env({"PYTHONPATH": "/leaked"}, {"PYTHONPATH": "/deliberate/site-packages"})
         assert env["PYTHONPATH"] == "/deliberate/site-packages"
 
     def test_does_not_mutate_base_env(self) -> None:
         base = {"PYTHONPATH": "/leaked", "PATH": "/usr/bin"}
         original = dict(base)
-        _sanitize_nuke_launch_env(base, {"HOME": "/home/user"})
+        sanitize_nuke_launch_env(base, {"HOME": "/home/user"})
         assert base == original

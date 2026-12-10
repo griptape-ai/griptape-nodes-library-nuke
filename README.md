@@ -125,11 +125,11 @@ For installs in non-standard locations, edit `nuke.installations` in the engine'
 |-------------------|------------------------------------------------------------------------|
 | `nuke.executable` | Absolute path to the fallback Nuke binary. See [Choosing which Nuke runs](docs/guides/nuke-setup.md#choosing-which-nuke-runs). |
 | `nuke.env`        | Global environment variables injected into every Nuke subprocess       |
-| `nuke.nuke_path`  | List of extra directories appended to `NUKE_PATH` for every invocation |
+| `nuke.nuke_path`  | Plugin and gizmo directories. Headless launches use this list in place of inherited `NUKE_PATH` when set. |
 
 ### Foundry license
 
-Set `foundry_LICENSE` in the Griptape Secrets panel. It is injected into the Nuke subprocess automatically — do not hardcode it in `env_overrides`.
+Add `FOUNDRY_LICENSE` in **Settings > API Keys & Secrets**. The library passes it to Nuke as `foundry_LICENSE`. See the [licence settings](docs/guides/nuke-setup.md#foundry-licence) for precedence.
 
 ## Publishing a Workflow as a Nuke Gizmo
 

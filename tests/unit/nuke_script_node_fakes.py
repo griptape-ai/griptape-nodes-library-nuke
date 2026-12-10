@@ -10,16 +10,22 @@ from griptape_nodes.retained_mode.events.config_events import (
     GetConfigValueResultFailure,
     GetConfigValueResultSuccess,
 )
+from griptape_nodes.retained_mode.events.secrets_events import (
+    GetSecretValueRequest,
+    GetSecretValueResultSuccess,
+)
 
 from nuke_nodes.nuke_script_node import NukeScriptNode
 
 
 def answer_config_requests(
     settings: dict[str, Any],
-) -> Callable[[object], GetConfigValueResultSuccess | GetConfigValueResultFailure]:
+) -> Callable[[object], GetConfigValueResultSuccess | GetConfigValueResultFailure | GetSecretValueResultSuccess]:
     def handle_request(
         request: object,
-    ) -> GetConfigValueResultSuccess | GetConfigValueResultFailure:
+    ) -> GetConfigValueResultSuccess | GetConfigValueResultFailure | GetSecretValueResultSuccess:
+        if isinstance(request, GetSecretValueRequest):
+            return GetSecretValueResultSuccess(value=None, result_details="No test secret configured")
         assert isinstance(request, GetConfigValueRequest)
         if request.category_and_key not in settings:
             return GetConfigValueResultFailure(result_details="Setting not found")

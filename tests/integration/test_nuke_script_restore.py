@@ -150,7 +150,7 @@ def test_reopening_a_workflow_with_stale_annotations_warns_and_preserves_ports(
     manifests: list[JobManifest] = []
 
     class FakeProvider:
-        def __init__(self, _launch: HeadlessLaunch) -> None:
+        def __init__(self, _launch: HeadlessLaunch, *, env: dict[str, str]) -> None:  # noqa: ARG002
             self.outputs: dict[str, str] = {}
 
         def submit(self, manifest: JobManifest) -> str:

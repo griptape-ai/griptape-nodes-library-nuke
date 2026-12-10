@@ -10,7 +10,7 @@ Some settings here are environment variables. These are named values that the op
 ## What you need
 
 - A Foundry Nuke installation on the same machine as Griptape Nodes. The Annotator is a panel the library adds to Nuke (see [The Griptape Annotator panel](annotator-panel.md)). Annotator builds ship for Nuke 14, 15, 16 and 17.
-- A Nuke license. If Nuke needs `foundry_LICENSE` to find it, add it as a secret under **Settings → API Keys & Secrets** (**Add Secret**). The library passes it to Nuke. A `foundry_LICENSE` value in `nuke.env` or in an installation's `env_overrides` is used instead.
+- A Nuke licence. If Nuke needs an environment variable to find it, see [Foundry licence](#foundry-licence).
 
 Publishing a workflow as a gizmo does not start Nuke, so it needs neither. See [Publishing a workflow as a gizmo](publishing-a-gizmo.md).
 
@@ -101,6 +101,15 @@ Set these alongside `installations` in the same config file.
 | `nuke.env` | Environment variables for every Nuke run. An installation's `env_overrides` win over these. |
 | `nuke.nuke_path` | Extra folders for `NUKE_PATH`, the list of folders where Nuke looks for plugins and gizmos. When this list is not empty, renders and baked copies use it in place of the `NUKE_PATH` from your environment. **Open in Nuke** puts them after the Annotator's own folder and before your environment's `NUKE_PATH`. |
 | `nuke.annotator_nuke_version` | The Annotator major for a global launch with no selected installation, or when path-based detection finds no version for an override or a wrapper fallback. Default 16. |
+
+## Foundry licence
+
+In **Settings > API Keys & Secrets**, use **Add Secret** to store `FOUNDRY_LICENSE`. The library passes the value to Nuke as `foundry_LICENSE`. If more than one value is available, the order is:
+
+1. `foundry_LICENSE` in the active installation's `env_overrides`.
+2. `foundry_LICENSE` in `nuke.env`.
+3. `foundry_LICENSE` already set in the engine process environment.
+4. The Secrets panel value.
 
 ## Choosing which Nuke runs
 
