@@ -43,7 +43,7 @@ The run does not start when:
 - `script_path` is empty. The message is "script_path is required".
 - The script is not at the path. The message is "Script not found: " followed by the full path.
 - `script_path` uses a macro or variable that cannot be resolved. The message is "Could not resolve Script Path '...': unknown variable(s) " followed by the names.
-- No Nuke is set up. The message is "nuke_executable is not set and nuke.executable engine setting is empty".
+- A direct launch has no executable configured. Set an absolute path for the chosen installation or use the node override.
 - The Nuke program is missing. The message is "Nuke executable not found: " followed by the path.
 
 If the node has no annotated inputs or outputs, it warns near Script Path and fails before launching Nuke. Turn off `nuke.empty_sidecar_is_error` in Library Settings if the script only needs to run on-open callbacks. An input-only script can run with either setting. A successful run with no declared outputs reports "Script ran. No outputs were rendered."
@@ -65,11 +65,12 @@ Connect **Failed** to handle a render failure and continue the workflow. A seque
 
 ## Messages from the buttons
 
+Both buttons report "Nuke executable is not configured for this direct launch" when a direct launch needs an executable and none is configured. They report "Nuke executable must be an absolute path: " for a relative path and "Nuke executable not found: " for a missing file, followed by the path.
+
 **Open in Nuke**:
 
 - "Script not found: " followed by the path, when the script is missing.
 - "script_path is not set", when the path is empty.
-- "Nuke executable not found: " followed by the path, when the Nuke program is not found.
 
 **Save Baked Copy**:
 

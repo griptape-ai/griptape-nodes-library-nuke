@@ -7,7 +7,6 @@ import os
 import pathlib
 import shutil
 import stat
-import subprocess
 import tempfile
 import urllib.request
 import uuid
@@ -51,7 +50,17 @@ from griptape_nodes.traits.options import Options
 from griptape_nodes.traits.slider import Slider
 
 from execution.direct import _STRIPPED_PYTHON_VARS, _STRIPPED_QT_VARS, DirectSubprocessProvider
-from execution.installations import NukeInstallation, find_installation, merged_installations
+from execution.installations import (
+    HeadlessLaunch,
+    NukeInstallation,
+    NukeInstallationConfigError,
+    detect_nuke_major,
+    find_installation,
+    list_configured_installations,
+    merged_installations,
+    resolve_headless_launch,
+    validate_executable_path,
+)
 from execution.provider import JobResult
 from nuke_host_api.value_types import nuke_frame_pattern
 from nuke_nodes.script_path import (
@@ -115,6 +124,17 @@ class _RenderPublicationError(RuntimeError):
     pass
 
 
+class _NukeLaunchTarget(NamedTuple):
+    executable_path: str
+    installation: NukeInstallation | None = None
+    detect_annotator_version_from_path: bool = False
+
+    def prepare_headless(self, runner_script: str) -> HeadlessLaunch:
+        launch = resolve_headless_launch(self.executable_path, runner_script, self.installation)
+        launch.validate()
+        return launch
+
+
 class SequencePathAndRange(NamedTuple):
     """A frame sequence as a Nuke-readable path plus its inclusive frame range."""
 
@@ -144,7 +164,7 @@ def _resolve_macro_dir(directory: str) -> str:
     except MacroSyntaxError:
         return directory
     result = GriptapeNodes.handle_request(GetPathForMacroRequest(parsed_macro=macro, variables={}))
-    if isinstance(result, GetPathForMacroResultSuccess):
+    if result.succeeded() and isinstance(result, GetPathForMacroResultSuccess):
         return str(result.absolute_path)
     return directory
 
@@ -300,13 +320,17 @@ def _sanitize_nuke_launch_env(base_env: Mapping[str, str], env_overrides: Mappin
     return env
 
 
+def _start_headless_job(launch: HeadlessLaunch, manifest: JobManifest) -> JobResult:
+    provider = DirectSubprocessProvider(launch)
+    return provider.result(provider.submit(manifest))
+
+
 def _build_open_in_nuke_launch(
     nuke_exe: str,
     script_path: str,
     overrides: list[KnobOverride],
-    env: dict[str, str],
-) -> tuple[list[str], dict[str, str]]:
-    """Return (command, env) for launching Nuke in GUI mode with overrides pre-applied."""
+) -> list[str]:
+    """Build the GUI command and its startup script with knob overrides."""
     overrides_data = {"knob_overrides": [{"node": o.node, "knob": o.knob, "value": o.value} for o in overrides]}
     tmpdir = tempfile.mkdtemp(prefix="griptape_nuke_")
     atexit.register(shutil.rmtree, tmpdir, True)
@@ -323,8 +347,7 @@ def _build_open_in_nuke_launch(
     with open(startup_path, "w", encoding="utf-8") as f:
         f.write(startup_src)
 
-    cmd = [nuke_exe, "-p", startup_path]
-    return cmd, env
+    return [nuke_exe, "-p", startup_path]
 
 
 class NukeScriptNode(SuccessFailureNode):
@@ -354,8 +377,12 @@ class NukeScriptNode(SuccessFailureNode):
         self._annotation_warning = ParameterMessage(name="annotation_warning", variant="warning", value="", hide=True)
         self.add_node_element(self._annotation_warning)
 
+        installation_error = ""
         try:
             installation_choices = [i.display_name for i in merged_installations(_get_config_value)]
+        except NukeInstallationConfigError as exc:
+            installation_error = str(exc)
+            installation_choices = []
         except Exception:
             installation_choices = []
         if not installation_choices:
@@ -370,6 +397,14 @@ class NukeScriptNode(SuccessFailureNode):
         )
         nuke_installation_param.add_trait(Options(choices=installation_choices))
         self.add_parameter(nuke_installation_param)
+        self._installation_config_error = ParameterMessage(
+            name="installation_config_error",
+            variant="error",
+            title="Nuke installation settings",
+            value=installation_error,
+            hide=not installation_error,
+        )
+        self.add_node_element(self._installation_config_error)
 
         self.add_parameter(
             Parameter(
@@ -422,7 +457,10 @@ class NukeScriptNode(SuccessFailureNode):
                 type="str",
                 default_value="",
                 display_name="Nuke Executable (override)",
-                tooltip="Leave blank to use the nuke.executable engine setting",
+                tooltip=(
+                    "Absolute path to the Nuke executable for Open in Nuke, renders, and baked copies. "
+                    "Leave blank to use Nuke Version, or nuke.executable if no version is selected."
+                ),
                 allow_output=False,
                 parent_element_name="Advanced",
             )
@@ -476,18 +514,24 @@ class NukeScriptNode(SuccessFailureNode):
         if resolution.path is None or not os.path.exists(resolution.path):
             return NodeMessageResult(success=False, details=describe_failure(resolution))
         script_path = resolution.path
-        nuke_exe = self._resolve_nuke_exe()
-        if not nuke_exe or not os.path.exists(nuke_exe):
-            return NodeMessageResult(success=False, details=f"Nuke executable not found: {nuke_exe!r}")
+        try:
+            target = self._resolve_gui_launch_target()
+            validate_executable_path(target.executable_path)
+        except (ValueError, OSError) as exc:
+            return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
 
         nuke_path_dirs: list[str] = list(_get_config_value(_NUKE_PATH_SETTING) or [])
-        installation = self._resolve_installation()
-        nuke_major = (
-            installation.annotator_nuke_version
-            if installation is not None
-            else int(_get_config_value(_ANNOTATOR_NUKE_VERSION_SETTING) or 16)
-        )
-        env: dict[str, str] = _sanitize_nuke_launch_env(os.environ, self._build_env(installation))
+        if target.installation is not None and not target.detect_annotator_version_from_path:
+            nuke_major = target.installation.annotator_nuke_version
+        else:
+            nuke_major = (
+                detect_nuke_major(pathlib.Path(target.executable_path))
+                if target.detect_annotator_version_from_path
+                else 0
+            )
+            if not nuke_major:
+                nuke_major = int(_get_config_value(_ANNOTATOR_NUKE_VERSION_SETTING) or 16)
+        env = _sanitize_nuke_launch_env(os.environ, self._build_env(target.installation))
 
         try:
             plugin_path = get_plugin_path(nuke_major)
@@ -507,8 +551,8 @@ class NukeScriptNode(SuccessFailureNode):
         overrides = self._build_knob_overrides(sidecar.expose_knobs)
 
         try:
-            cmd, launch_env = _build_open_in_nuke_launch(nuke_exe, script_path, overrides, env)
-            subprocess.Popen(cmd, env=launch_env)  # noqa: S603
+            cmd = _build_open_in_nuke_launch(target.executable_path, script_path, overrides)
+            DirectSubprocessProvider.launch_gui(cmd, env)
         except OSError as exc:
             return NodeMessageResult(success=False, details=str(exc))
 
@@ -532,7 +576,12 @@ class NukeScriptNode(SuccessFailureNode):
         button: Button,  # noqa: ARG002
         details: ButtonDetailsMessagePayload,  # noqa: ARG002
     ) -> NodeMessageResult:
-        self._refresh_installation_choices()
+        try:
+            self._refresh_installation_choices()
+        except NukeInstallationConfigError as exc:
+            self._set_installation_config_error(str(exc))
+            return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
+        self._set_installation_config_error("")
         script_path = self._existing_script_path()
         if script_path is None:
             self._set_annotation_warning("")
@@ -543,6 +592,14 @@ class NukeScriptNode(SuccessFailureNode):
         if error is not None:
             return NodeMessageResult(success=False, details=error, altered_workflow_state=False)
         return NodeMessageResult(success=True, details="UI refreshed.", altered_workflow_state=True)
+
+    def _set_installation_config_error(self, message: str) -> None:
+        element = self._installation_config_error
+        if element.value != message:
+            element.value = message
+        hidden = not message
+        if element.hide != hidden:
+            element.hide = hidden
 
     def _refresh_installation_choices(self) -> None:
         choices = [i.display_name for i in merged_installations(_get_config_value)]
@@ -597,6 +654,8 @@ class NukeScriptNode(SuccessFailureNode):
             return sidecar.error
         try:
             parameters = self._dynamic_parameters(sidecar)
+            group_names = list(dict.fromkeys(p.parent_element_name for p in parameters if p.parent_element_name))
+            groups = [ParameterGroup(name=name) for name in group_names]
         except ValueError as exc:
             message = self._sidecar_error_message(script_path, exc)
             self._set_annotation_warning(message)
@@ -608,14 +667,13 @@ class NukeScriptNode(SuccessFailureNode):
         for name in sorted(old_names):
             self.remove_parameter_element_by_name(name)
 
-        groups = list(dict.fromkeys(p.parent_element_name for p in parameters if p.parent_element_name))
-        for name in groups:
-            self.add_node_element(ParameterGroup(name=name))
+        for group in groups:
+            self.add_node_element(group)
         for parameter in parameters:
             self.add_parameter(parameter)
-        self._dynamic_group_names[:] = groups
+        self._dynamic_group_names[:] = group_names
         self._dynamic_param_names[:] = [p.name for p in parameters]
-        self.metadata["_nuke_dynamic_groups"] = groups
+        self.metadata["_nuke_dynamic_groups"] = group_names
         self._move_status_to_bottom()
         return None
 
@@ -629,6 +687,10 @@ class NukeScriptNode(SuccessFailureNode):
                 raise ValueError(f"Duplicate port or control name: {knob.param_name}")
             parameters.append(self._exposed_knob_parameter(knob, sidecar.knob_schema))
             names.add(knob.param_name)
+        # Apply BaseNode.add_parameter's whitespace rule before Refresh UI removes existing ports.
+        for parameter in parameters:
+            if any(char.isspace() for char in parameter.name):
+                raise ValueError(f"Parameter name {parameter.name!r} contains whitespace")
         groups = {p.parent_element_name for p in parameters if p.parent_element_name}
         static_names = {p.name for p in self.parameters if not p.user_defined}
         static_names.update({"Advanced", "Status", "annotation_warning"})
@@ -872,7 +934,7 @@ class NukeScriptNode(SuccessFailureNode):
                     macro = None
                 if macro is not None:
                     result = GriptapeNodes.handle_request(GetPathForMacroRequest(parsed_macro=macro, variables={}))
-                    if isinstance(result, GetPathForMacroResultSuccess):
+                    if result.succeeded() and isinstance(result, GetPathForMacroResultSuccess):
                         return str(result.absolute_path)
             return val
         if isinstance(val, bytes):
@@ -893,7 +955,7 @@ class NukeScriptNode(SuccessFailureNode):
         policy, so callers must use final_file_path rather than the path they passed in.
         """
         result = GriptapeNodes.handle_request(WriteFileRequest(file_path=path, content=content))
-        if not isinstance(result, WriteFileResultSuccess):
+        if not (result.succeeded() and isinstance(result, WriteFileResultSuccess)):
             raise RuntimeError(f"Failed to write scratch file: {path}")
         return result.final_file_path
 
@@ -906,20 +968,36 @@ class NukeScriptNode(SuccessFailureNode):
             env.setdefault("foundry_LICENSE", fl)
         return env
 
-    def _resolve_installation(self) -> NukeInstallation | None:
+    def _build_headless_env(self, target: _NukeLaunchTarget) -> dict[str, str]:
+        env = self._build_env(target.installation)
+        nuke_path_dirs: list[str] = _get_config_value(_NUKE_PATH_SETTING) or []
+        if nuke_path_dirs:
+            env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
+        return env
+
+    def _resolve_gui_launch_target(self) -> _NukeLaunchTarget:
+        target = self._resolve_launch_target()
+        installation = target.installation
+        if installation is not None and not target.executable_path and installation.uses_headless_wrapper:
+            return target._replace(
+                executable_path=_get_config_value(_EXECUTABLE_SETTING) or "", detect_annotator_version_from_path=True
+            )
+        return target
+
+    def _resolve_launch_target(self) -> _NukeLaunchTarget:
+        override = self.get_parameter_value("nuke_executable")
+        if override:
+            return _NukeLaunchTarget(str(override), detect_annotator_version_from_path=True)
+
         selected = str(self.get_parameter_value("nuke_installation") or "")
         if selected and selected != "(none configured)":
-            return find_installation(selected, _get_config_value)
-        return None
-
-    def _resolve_nuke_exe(self) -> str:
-        override = self.get_parameter_value("nuke_executable") or ""
-        if override:
-            return str(override)
-        inst = self._resolve_installation()
-        if inst:
-            return inst.executable_path
-        return _get_config_value(_EXECUTABLE_SETTING) or ""
+            installation = find_installation(selected, _get_config_value)
+            if installation is not None:
+                return _NukeLaunchTarget(installation.executable_path, installation)
+        else:
+            # An invalid list can leave new nodes without a selection.
+            list_configured_installations(_get_config_value)
+        return _NukeLaunchTarget(_get_config_value(_EXECUTABLE_SETTING) or "")
 
     # ------------------------------------------------------------------
     # Validation and execution
@@ -936,11 +1014,11 @@ class NukeScriptNode(SuccessFailureNode):
         elif not os.path.exists(resolution.path):
             errors.append(FileNotFoundError(describe_failure(resolution)))
 
-        nuke_exe = self._resolve_nuke_exe()
-        if not nuke_exe:
-            errors.append(ValueError("nuke_executable is not set and nuke.executable engine setting is empty"))
-        elif not os.path.exists(nuke_exe):
-            errors.append(FileNotFoundError(f"Nuke executable not found: {nuke_exe}"))
+        try:
+            target = self._resolve_launch_target()
+            target.prepare_headless(_RUNNER_SCRIPT)
+        except (ValueError, OSError, NotImplementedError) as exc:
+            errors.append(exc)
 
         return errors or None
 
@@ -993,18 +1071,13 @@ class NukeScriptNode(SuccessFailureNode):
                 success=False, details="Set 'Baked Script Output Path' first.", altered_workflow_state=False
             )
 
-        installation = self._resolve_installation()
-        nuke_exe = self._resolve_nuke_exe()
-        if not nuke_exe:
-            return NodeMessageResult(
-                success=False, details="Nuke executable not configured.", altered_workflow_state=False
-            )
+        try:
+            target = self._resolve_launch_target()
+            launch = target.prepare_headless(_BAKE_RUNNER_SCRIPT)
+        except (ValueError, OSError, NotImplementedError) as exc:
+            return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
 
-        nuke_path_dirs: list[str] = _get_config_value(_NUKE_PATH_SETTING) or []
-        env = self._build_env(installation)
-        if nuke_path_dirs:
-            env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
-
+        env = self._build_headless_env(target)
         inputs: dict[str, ManifestInput] = {}
         for ann in sidecar.annotations:
             if ann.role == "input":
@@ -1053,11 +1126,7 @@ class NukeScriptNode(SuccessFailureNode):
             env=env,
             bake_output_path=str(baked_path),
         )
-        provider = DirectSubprocessProvider(
-            nuke_exe=nuke_exe, runner_script=_BAKE_RUNNER_SCRIPT, installation=installation
-        )
-        result = provider.result(provider.submit(manifest))
-
+        result = _start_headless_job(launch, manifest)
         if result.return_code != 0:
             log_tail = "\n".join(result.log[-10:]) if result.log else "(no output)"
             return NodeMessageResult(
@@ -1162,6 +1231,8 @@ class NukeScriptNode(SuccessFailureNode):
 
     @staticmethod
     def _forward_runner_logs(result: JobResult) -> None:
+        # NOTE(DH): Engine workers can omit the node name, so these logs may be missing from the node's Logs panel.
+        # https://github.com/griptape-ai/griptape-nodes-engine/issues/6557
         errors: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
         warnings: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
         regular: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
@@ -1211,15 +1282,16 @@ class NukeScriptNode(SuccessFailureNode):
             )
             return
 
-        installation = self._resolve_installation()
-        nuke_exe = self._resolve_nuke_exe()
+        try:
+            target = self._resolve_launch_target()
+            launch = target.prepare_headless(_RUNNER_SCRIPT)
+        except (ValueError, OSError, NotImplementedError) as exc:
+            self._report_render_failure(str(exc))
+            return
+
         frame_start = _parse_frame(self.get_parameter_value("frame_start"))
         frame_end = _parse_frame(self.get_parameter_value("frame_end"))
-
-        nuke_path_dirs: list[str] = _get_config_value(_NUKE_PATH_SETTING) or []
-        env = self._build_env(installation)
-        if nuke_path_dirs:
-            env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
+        env = self._build_headless_env(target)
 
         inputs: dict[str, ManifestInput] = {}
         outputs: dict[str, ManifestOutput] = {}
@@ -1293,10 +1365,7 @@ class NukeScriptNode(SuccessFailureNode):
                 env=env,
                 empty_sidecar_is_error=empty_sidecar_is_error,
             )
-            provider = DirectSubprocessProvider(
-                nuke_exe=nuke_exe, runner_script=_RUNNER_SCRIPT, installation=installation
-            )
-            result = provider.result(provider.submit(manifest))
+            result = _start_headless_job(launch, manifest)
 
             self._forward_runner_logs(result)
             if result.return_code != 0:

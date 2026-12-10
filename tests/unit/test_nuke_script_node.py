@@ -5,20 +5,16 @@ from __future__ import annotations
 import json
 import logging
 import shutil
-from collections.abc import Callable
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from griptape_nodes.common.sequences.models import MissingItemPolicy, Sequence, SequenceEntry
-from griptape_nodes.exe_types.core_types import ParameterMessage
+from griptape_nodes.exe_types.core_types import Parameter, ParameterMessage
 from griptape_nodes.files.file import FileLoadError, FileWriteError
-from griptape_nodes.retained_mode.events.config_events import (
-    GetConfigValueRequest,
-    GetConfigValueResultFailure,
-    GetConfigValueResultSuccess,
-)
 from griptape_nodes.retained_mode.events.os_events import (
     DeleteFileRequest,
     DeleteFileResultSuccess,
@@ -33,9 +29,12 @@ from griptape_nodes.retained_mode.events.os_events import (
 )
 from griptape_nodes.retained_mode.events.project_events import GetPathForMacroResultSuccess
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+from griptape_nodes.traits.options import Options
 
+from execution.installations import NukeInstallation
 from execution.provider import JobResult, JobStatus
 from nuke_nodes.nuke_script_node import (
+    NukeScriptNode,
     SequencePathAndRange,
     _coerce_knob_value,
     _get_config_value,
@@ -45,8 +44,11 @@ from nuke_nodes.nuke_script_node import (
 )
 from script_parser.annotation import GriptapeAnnotation
 from script_parser.sidecar import write_sidecar
+from tests.unit.nuke_script_node_fakes import answer_config_requests
+from tests.unit.nuke_script_node_fakes import make_nuke_script_node as _make_node
 
 FIXTURES = Path(__file__).parent / "fixtures"
+_INSTALLATION_ERROR = "Nuke installation 'Broken Nuke' in nuke.installations: launch_args must be a JSON string"
 
 
 # ---------------------------------------------------------------------------
@@ -429,37 +431,6 @@ class TestCoerceKnobValue:
 # ---------------------------------------------------------------------------
 
 
-def _make_node() -> Any:
-    """Instantiate NukeScriptNode with the Griptape framework base mocked out."""
-    with patch("nuke_nodes.nuke_script_node.SuccessFailureNode.__init__", return_value=None):
-        from nuke_nodes.nuke_script_node import NukeScriptNode
-
-        parameters = {}
-        stub_type = type(
-            "_NukeScriptNodeStub", (NukeScriptNode,), {"parameters": property(lambda self: list(parameters.values()))}
-        )
-        node = stub_type.__new__(stub_type)
-        node._dynamic_param_names = []
-        node._dynamic_group_names = []
-        node._annotation_warning = ParameterMessage(name="annotation_warning", variant="warning", value="", hide=True)
-        node.metadata = {}
-        node.parameter_output_values = MagicMock()  # type: ignore[assignment]
-        node.name = "NukeScriptNode1"
-        node._engine = MagicMock()
-
-        # Stub framework methods used by our code
-        node.add_parameter = MagicMock(side_effect=lambda parameter: parameters.__setitem__(parameter.name, parameter))
-        node.add_node_element = MagicMock()
-        node.remove_parameter_element_by_name = MagicMock(side_effect=lambda name: parameters.pop(name, None))
-        node.get_parameter_value = MagicMock(return_value=None)
-        node._clear_execution_status = MagicMock()
-        node._set_status_results = MagicMock()
-        node._handle_failure_exception = MagicMock()
-        node._create_status_parameters = MagicMock()
-
-        return node
-
-
 class TestRefreshDynamicPorts:
     def test_clears_old_ports_on_missing_file(self, tmp_path: Path) -> None:
         node = _make_node()
@@ -592,6 +563,21 @@ class TestSidecarWarnings:
         }
         assert node._annotation_warning.hide
 
+    def test_rejects_whitespace_in_exposed_control_names_before_rebuilding_ports(self, script_copy: Path) -> None:
+        sidecar = script_copy.with_suffix(".gt.json")
+        shutil.copyfile(FIXTURES / "constant_write.gt.json", sidecar)
+        node = _make_node()
+        node._refresh_dynamic_ports(str(script_copy))
+        node.remove_parameter_element_by_name.reset_mock()
+        contents = json.loads(sidecar.read_text(encoding="utf-8"))
+        contents["annotations"][1]["gt_expose"][0]["knob"] = "Bg.bad color"
+        sidecar.write_text(json.dumps(contents), encoding="utf-8")
+
+        error = node._refresh_dynamic_ports(str(script_copy))
+
+        assert error is not None and "Bg_bad color" in error
+        node.remove_parameter_element_by_name.assert_not_called()
+
     @pytest.mark.parametrize("sidecar_state", ["missing", "empty", "knob-only"])
     def test_warns_when_no_inputs_or_outputs_are_annotated(self, script_copy: Path, sidecar_state: str) -> None:
         from script_parser.annotation import ExposedKnob
@@ -641,8 +627,6 @@ class TestSidecarWarnings:
 
 class TestInitMetadataGroupPreCreation:
     def test_pre_creates_groups_from_metadata(self) -> None:
-        from nuke_nodes.nuke_script_node import NukeScriptNode
-
         metadata: dict = {"_nuke_dynamic_groups": ["Outputs", "GradeRed"]}
 
         node = NukeScriptNode.__new__(NukeScriptNode)
@@ -725,6 +709,89 @@ class TestRefreshDynamicPortsMetadata:
         assert any(isinstance(t, Slider) for t in traits), "float param should have Slider trait"
 
 
+def test_refresh_ui_rediscovers_installations_and_keeps_the_selection(tmp_path: Path) -> None:
+    configured = NukeInstallation("Studio", str(tmp_path / "studio.exe"))
+    discovered = NukeInstallation("New Nuke", str(tmp_path / "new.exe"))
+    node = _make_node()
+    options = Options(choices=[configured.display_name])
+    parameter = Parameter(name="nuke_installation")
+    parameter.add_trait(options)
+    node.get_parameter_by_name = MagicMock(return_value=parameter)
+    node.get_parameter_value.side_effect = {"nuke_installation": configured.display_name}.get
+    node.set_parameter_value = MagicMock()
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("execution.installations.auto_discover_installations", return_value=[discovered]) as discover,
+    ):
+        engine.handle_request.side_effect = answer_config_requests({"nuke.installations": [configured.to_dict()]})
+
+        result = node._on_refresh_ui(MagicMock(), MagicMock())
+
+    assert result.success
+    assert options.choices == [configured.display_name, discovered.display_name]
+    discover.assert_called_once_with()
+    node.set_parameter_value.assert_not_called()
+
+
+def test_node_creation_explains_invalid_installation_settings() -> None:
+    node = NukeScriptNode.__new__(NukeScriptNode)
+    node.metadata = {}
+    node.add_node_element = MagicMock()
+    node.add_parameter = MagicMock()
+    node._create_status_parameters = MagicMock()
+    config = {"nuke.installations": {"Broken Nuke": {"launch_args": ["nuke-16"]}}}
+
+    with (
+        patch("nuke_nodes.nuke_script_node.SuccessFailureNode.__init__"),
+        patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
+    ):
+        node.__init__("Nuke Script")
+
+    elements = [call.args[0] for call in node.add_node_element.call_args_list]
+    message = next(element for element in elements if element.name == "installation_config_error")
+    assert isinstance(message, ParameterMessage)
+    assert not message.hide
+    assert _INSTALLATION_ERROR in message.value
+    assert node._annotation_warning.hide
+
+
+def test_refresh_ui_keeps_the_selection_until_installation_config_is_fixed(tmp_path: Path) -> None:
+    # Given a previously valid selection and an unrelated installation with an invalid field.
+    studio = NukeInstallation("Studio Nuke", str(tmp_path / "studio.exe"))
+    node = _make_node()
+    options = Options(choices=[studio.display_name])
+    parameter = Parameter(name="nuke_installation")
+    parameter.add_trait(options)
+    node.get_parameter_by_name = MagicMock(return_value=parameter)
+    node.get_parameter_value.side_effect = {"nuke_installation": studio.display_name}.get
+    node.set_parameter_value = MagicMock()
+    config = {"nuke.installations": [studio.to_dict(), {"display_name": "Broken Nuke", "launch_args": 0}]}
+
+    with (
+        patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
+        patch("execution.installations.auto_discover_installations", return_value=[]) as discover,
+    ):
+        # When Refresh UI reads the bad configuration, then the choices are left alone.
+        failed = node._on_refresh_ui(MagicMock(), MagicMock())
+        assert not failed.success
+        assert not failed.altered_workflow_state
+        assert _INSTALLATION_ERROR in failed.details
+        assert node._installation_config_error.value == failed.details
+        assert not node._installation_config_error.hide
+        assert options.choices == [studio.display_name]
+        discover.assert_not_called()
+
+        # When the bad entry is fixed, then Refresh UI clears the message and updates the choices.
+        config["nuke.installations"][1]["launch_args"] = "nuke-16"
+        refreshed = node._on_refresh_ui(MagicMock(), MagicMock())
+
+    assert refreshed.success
+    assert node._installation_config_error.hide
+    assert node._installation_config_error.value == ""
+    assert options.choices == [studio.display_name, "Broken Nuke"]
+    node.set_parameter_value.assert_not_called()
+
+
 class TestAfterValueSet:
     def test_always_calls_refresh_on_script_path(self) -> None:
         node = _make_node()
@@ -743,18 +810,6 @@ class TestAfterValueSet:
         node._refresh_dynamic_ports.assert_not_called()
 
 
-def _answer_config(
-    settings: dict[str, Any],
-) -> Callable[[object], GetConfigValueResultSuccess | GetConfigValueResultFailure]:
-    def handle_request(request: object) -> GetConfigValueResultSuccess | GetConfigValueResultFailure:
-        assert isinstance(request, GetConfigValueRequest)
-        if request.category_and_key not in settings:
-            return GetConfigValueResultFailure(result_details="unset")
-        return GetConfigValueResultSuccess(value=settings[request.category_and_key], result_details="configured")
-
-    return handle_request
-
-
 class TestSettingsReads:
     def test_settings_are_read_with_requests_not_config_manager(self) -> None:
         """A worker refuses ConfigManager while a node runs, so settings must come through a request."""
@@ -762,16 +817,16 @@ class TestSettingsReads:
         settings = {"nuke.executable": "/opt/nuke/Nuke16", "nuke.env": {"OCIO": "/cfg.ocio"}}
         with (
             patch.object(GriptapeNodes, "ConfigManager", side_effect=AssertionError("ConfigManager used")),
-            patch.object(GriptapeNodes, "handle_request", side_effect=_answer_config(settings)),
+            patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(settings)),
         ):
-            executable = node._resolve_nuke_exe()
+            target = node._resolve_launch_target()
             env = node._build_env(None)
 
-        assert executable == "/opt/nuke/Nuke16"
+        assert target.executable_path == "/opt/nuke/Nuke16"
         assert env["OCIO"] == "/cfg.ocio"
 
     def test_unset_setting_reads_as_none(self) -> None:
-        with patch.object(GriptapeNodes, "handle_request", side_effect=_answer_config({})):
+        with patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests({})):
             value = _get_config_value("nuke.nuke_path")
 
         assert value is None
@@ -789,9 +844,12 @@ def _deleted_file(request: DeleteFileRequest) -> DeleteFileResultSuccess:
 
 
 @pytest.fixture
-def render_node(script_copy: Path) -> Any:
+def render_node(script_copy: Path, nuke_executable: Path) -> Any:
     node = _make_node()
-    node.get_parameter_value.side_effect = {"script_path": str(script_copy), "nuke_executable": "nuke"}.get
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script_copy),
+        "nuke_executable": str(nuke_executable),
+    }.get
     node._write_scratch_file = MagicMock(return_value="/fake/scratch.png")
     return node
 
@@ -802,7 +860,7 @@ class TestRenderOutcomes:
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
         ):
-            engine.handle_request.side_effect = _answer_config(
+            engine.handle_request.side_effect = answer_config_requests(
                 {"nuke.empty_sidecar_is_error": False, "nuke.env": {"OCIO": "/config.ocio"}}
             )
             provider.return_value.result.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0)
@@ -827,7 +885,7 @@ class TestRenderOutcomes:
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
         ):
-            engine.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": True})
+            engine.handle_request.side_effect = answer_config_requests({"nuke.empty_sidecar_is_error": True})
             provider.return_value.result.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0)
             render_node.process()
 
@@ -877,14 +935,13 @@ class TestRenderOutcomes:
 
     def test_open_in_nuke_still_launches_with_a_malformed_sidecar(self, render_node: Any, script_copy: Path) -> None:
         script_copy.with_suffix(".gt.json").write_text("{", encoding="utf-8")
-        render_node._resolve_nuke_exe = MagicMock(return_value=str(script_copy))
 
         with (
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
             patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=script_copy.parent),
-            patch("nuke_nodes.nuke_script_node.subprocess.Popen") as launch,
+            patch("execution.direct.subprocess.Popen") as launch,
         ):
-            engine.handle_request.side_effect = _answer_config({})
+            engine.handle_request.side_effect = answer_config_requests({})
             result = render_node._open_in_nuke(MagicMock(), MagicMock())
 
         assert result.success
@@ -909,7 +966,7 @@ class TestRenderOutcomes:
         unexpected.write_bytes(b"rendered to an unassigned path")
         render_node._write_scratch_file.side_effect = [beauty.as_posix(), mask.as_posix()]
         returned = {"beauty": beauty.as_posix(), "mask": unexpected.as_posix()}
-        answer_config = _answer_config({})
+        answer_config = answer_config_requests({})
 
         def handle_request(request: object) -> object:
             if isinstance(request, DeleteFileRequest):
@@ -963,7 +1020,7 @@ class TestRenderOutcomes:
         render_node._handle_failure_exception = type(render_node)._handle_failure_exception.__get__(render_node)
         render_node.failure_output = MagicMock()
         render_node._has_outgoing_connections = MagicMock(return_value=True)
-        answer_config = _answer_config({})
+        answer_config = answer_config_requests({})
 
         def handle_request(request: object) -> object:
             if isinstance(request, DeleteFileRequest):
@@ -994,7 +1051,7 @@ class TestRenderOutcomes:
 
     @pytest.mark.parametrize("scenario", ["incomplete", "nuke-failed", "complete", "publication-failed"])
     def test_sequence_publication_uses_current_run_and_preserves_other_frames(
-        self, render_node: Any, script_copy: Path, scenario: str
+        self, render_node: Any, script_copy: Path, nuke_executable: Path, scenario: str
     ) -> None:
         from griptape_nodes.retained_mode.events.os_events import ScanSequencesRequest, ScanSequencesResultSuccess
 
@@ -1006,7 +1063,7 @@ class TestRenderOutcomes:
         render_node._refresh_dynamic_ports(str(script_copy))
         render_node.get_parameter_value.side_effect = {
             "script_path": str(script_copy),
-            "nuke_executable": "nuke",
+            "nuke_executable": str(nuke_executable),
             "frame_start": 1,
             "frame_end": 2,
         }.get
@@ -1015,7 +1072,7 @@ class TestRenderOutcomes:
         for number in (1, 2, 3):
             (destination / f"frame_{number:04}.png").write_bytes(b"old")
         render_node._resolve_sequence_output_path = MagicMock(return_value=(destination / "frame_####.png").as_posix())
-        answer_config = _answer_config({})
+        answer_config = answer_config_requests({})
 
         def handle_request(request: object) -> object:
             if isinstance(request, MakeDirectoryRequest):
@@ -1130,7 +1187,7 @@ class TestRenderOutcomes:
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
             caplog.at_level(logging.INFO, logger="griptape_nodes"),
         ):
-            engine.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": False})
+            engine.handle_request.side_effect = answer_config_requests({"nuke.empty_sidecar_is_error": False})
             provider.return_value.result.return_value = JobResult(
                 "handle", status, return_code, log=["WARNING: runner diagnostic"], stdout=["script callback"]
             )
@@ -1218,7 +1275,7 @@ class TestRenderPreflight:
         render_node._resolve_sequence_output_path = MagicMock(
             return_value=(script_copy.parent / "frames" / "frame_####.png").as_posix()
         )
-        answer_config = _answer_config({})
+        answer_config = answer_config_requests({})
 
         def handle_request(request: object) -> object:
             if isinstance(request, MakeDirectoryRequest):
@@ -1247,6 +1304,428 @@ class TestRenderPreflight:
         assert any(isinstance(call.args[0], DeleteFileRequest) for call in engine.handle_request.call_args_list)
 
 
+@dataclass(frozen=True, kw_only=True)
+class HeadlessLaunchCase:
+    expected_prefix: tuple[str, ...]
+    expected_profile: str
+    launch_mode: str | None = None
+    launch_args: str = ""
+    use_override: bool = False
+
+
+@pytest.mark.parametrize("action", ["render", "bake"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            HeadlessLaunchCase(
+                launch_mode="direct",
+                use_override=True,
+                expected_prefix=("{root}/override.exe",),
+                expected_profile="global",
+            ),
+            id="override-beats-direct",
+        ),
+        pytest.param(
+            HeadlessLaunchCase(
+                launch_mode="rez",
+                launch_args="nuke-16",
+                use_override=True,
+                expected_prefix=("{root}/override.exe",),
+                expected_profile="global",
+            ),
+            id="override-beats-rez",
+        ),
+        pytest.param(
+            HeadlessLaunchCase(
+                launch_mode="custom",
+                launch_args="studio-launch --nuke",
+                use_override=True,
+                expected_prefix=("{root}/override.exe",),
+                expected_profile="global",
+            ),
+            id="override-beats-custom",
+        ),
+        pytest.param(
+            HeadlessLaunchCase(
+                launch_mode="direct", expected_prefix=("{root}/selected Nuke.exe",), expected_profile="studio"
+            ),
+            id="selected-direct",
+        ),
+        pytest.param(
+            HeadlessLaunchCase(
+                launch_mode="rez",
+                launch_args="nuke-16",
+                expected_prefix=("rez-env", "nuke-16", "--", "nuke"),
+                expected_profile="studio",
+            ),
+            id="selected-rez",
+        ),
+        pytest.param(
+            HeadlessLaunchCase(
+                launch_mode="custom",
+                launch_args="studio-launch --nuke",
+                expected_prefix=("studio-launch", "--nuke"),
+                expected_profile="studio",
+            ),
+            id="selected-custom-wrapper",
+        ),
+        pytest.param(
+            HeadlessLaunchCase(
+                launch_mode="custom", expected_prefix=("{root}/selected Nuke.exe",), expected_profile="studio"
+            ),
+            id="selected-custom-direct",
+        ),
+        pytest.param(
+            HeadlessLaunchCase(expected_prefix=("{root}/global.exe",), expected_profile="global"), id="global-fallback"
+        ),
+    ],
+)
+def test_headless_launch_uses_the_winning_configuration(action: str, case: HeadlessLaunchCase, tmp_path: Path) -> None:
+    # Given an override, selected installation, or global fallback.
+    script = tmp_path / "comp.nk"
+    baked = tmp_path / "baked.nk"
+    selected = tmp_path / "selected Nuke.exe"
+    fallback = tmp_path / "global.exe"
+    override = tmp_path / "override.exe"
+    for path in (script, fallback, override):
+        path.touch()
+    if not case.launch_args:
+        selected.touch()
+    node = _make_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script),
+        "baked_script_path": str(baked),
+        "nuke_installation": "Studio Nuke" if case.launch_mode else "(none configured)",
+        "nuke_executable": str(override) if case.use_override else "",
+    }.get
+    config = {
+        "nuke.empty_sidecar_is_error": False,
+        "nuke.executable": str(fallback),
+        "nuke.env": {"NUKE_TEST_PROFILE": "global"},
+        "nuke.installations": {
+            "Studio Nuke": {
+                "executable_path": "" if case.launch_args else str(selected),
+                "launch_mode": case.launch_mode,
+                "launch_args": case.launch_args,
+                "env_overrides": {"NUKE_TEST_PROFILE": "studio", "NUKE_TEST_STUDIO_ONLY": "enabled"},
+            },
+        }
+        if case.launch_mode
+        else {},
+    }
+    expected_prefix = [
+        str(tmp_path / arg.removeprefix("{root}/")) if arg.startswith("{root}/") else arg
+        for arg in case.expected_prefix
+    ]
+    runner = "runner.py" if action == "render" else "baker.py"
+
+    with (
+        patch.object(GriptapeNodes, "ConfigManager", side_effect=AssertionError("ConfigManager used")),
+        patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
+        patch("execution.installations.auto_discover_installations", return_value=[]),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        launch.return_value.returncode = 0
+        launch.return_value.communicate.return_value = ("", "")
+
+        # When the artist renders or bakes the script.
+        if action == "render":
+            errors = node.validate_before_node_run()
+            assert errors is None
+            node.process()
+            node._set_status_results.assert_called_once_with(
+                was_successful=True, result_details="Script ran. No outputs were rendered."
+            )
+        else:
+            result = node._save_baked_copy(MagicMock(), MagicMock())
+            assert result.success, result.details
+
+    # Then the runner and environment come from the winning selection.
+    launch.assert_called_once()
+    argv = launch.call_args.args[0]
+    assert argv[: len(expected_prefix) + 1] == [*expected_prefix, "-t"]
+    assert Path(argv[len(expected_prefix) + 1]).name == runner
+    env = launch.call_args.kwargs["env"]
+    assert env["NUKE_TEST_PROFILE"] == case.expected_profile
+    assert env.get("NUKE_TEST_STUDIO_ONLY") == ("enabled" if case.expected_profile == "studio" else None)
+
+
+@pytest.mark.parametrize("action", ["validate", "render", "open", "bake"])
+def test_invalid_installation_config_blocks_launch_even_when_another_entry_is_selected(
+    tmp_path: Path, action: str
+) -> None:
+    script = tmp_path / "comp.nk"
+    executable = tmp_path / "Nuke.exe"
+    script.touch()
+    executable.touch()
+    node = _make_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script),
+        "baked_script_path": str(tmp_path / "baked.nk"),
+        "nuke_installation": "Studio Nuke",
+    }.get
+    installations: dict[str, dict[str, Any]] = {"Studio Nuke": {"executable_path": str(executable)}}
+    config = {
+        "nuke.empty_sidecar_is_error": False,
+        "nuke.executable": str(executable),
+        "nuke.installations": installations,
+    }
+
+    with (
+        patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+    ):
+        if action == "render":
+            errors = node.validate_before_node_run()
+            assert errors is None
+        installations["Broken Nuke"] = {"launch_mode": "custom", "launch_args": ["nuke-16"]}
+
+        if action == "validate":
+            errors = node.validate_before_node_run()
+            assert errors is not None and len(errors) == 1
+            assert isinstance(errors[0], ValueError)
+            message = str(errors[0])
+        elif action == "render":
+            node.process()
+            node._set_status_results.assert_called_once()
+            assert node._set_status_results.call_args.kwargs["was_successful"] is False
+            message = node._set_status_results.call_args.kwargs["result_details"]
+            node._handle_failure_exception.assert_called_once()
+        else:
+            button_callback = node._open_in_nuke if action == "open" else node._save_baked_copy
+            result = button_callback(MagicMock(), MagicMock())
+            assert not result.success
+            assert not result.altered_workflow_state
+            message = result.details
+
+    assert _INSTALLATION_ERROR in message
+    assert '"launch_args": "nuke-16"' in message
+    provider.assert_not_called()
+    provider.launch_gui.assert_not_called()
+
+
+def test_invalid_installation_config_blocks_global_fallback_without_a_selected_version(tmp_path: Path) -> None:
+    script = tmp_path / "comp.nk"
+    executable = tmp_path / "Nuke.exe"
+    script.touch()
+    executable.touch()
+    node = _make_node()
+    node.get_parameter_value.side_effect = {"script_path": str(script), "nuke_installation": "(none configured)"}.get
+    config = {
+        "nuke.executable": str(executable),
+        "nuke.installations": {"Broken Nuke": {"launch_args": ["nuke-16"]}},
+    }
+
+    with patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)):
+        errors = node.validate_before_node_run()
+
+    assert errors is not None and len(errors) == 1
+    assert _INSTALLATION_ERROR in str(errors[0])
+
+
+@pytest.mark.parametrize("action", ["render", "open", "bake"])
+def test_explicit_executable_override_bypasses_invalid_installations(tmp_path: Path, action: str) -> None:
+    script = tmp_path / "comp.nk"
+    executable = tmp_path / "Nuke.exe"
+    script.touch()
+    executable.touch()
+    node = _make_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script),
+        "baked_script_path": str(tmp_path / "baked.nk"),
+        "nuke_installation": "Broken Nuke",
+        "nuke_executable": str(executable),
+    }.get
+    config = {
+        "nuke.empty_sidecar_is_error": False,
+        "nuke.installations": {"Broken Nuke": {"executable_path": False}},
+    }
+
+    with (
+        patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
+        patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
+        patch("nuke_nodes.nuke_script_node._start_headless_job") as headless,
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.launch_gui") as gui,
+    ):
+        headless.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0)
+        if action == "render":
+            errors = node.validate_before_node_run()
+            assert errors is None
+            node.process()
+        else:
+            button_callback = node._open_in_nuke if action == "open" else node._save_baked_copy
+            result = button_callback(MagicMock(), MagicMock())
+            assert result.success, result.details
+
+    if action == "open":
+        gui.assert_called_once()
+        assert gui.call_args.args[0][0] == str(executable)
+    else:
+        headless.assert_called_once()
+        assert headless.call_args.args[0].prefix == (str(executable),)
+
+
+@pytest.mark.parametrize("action", ["render", "bake"])
+def test_missing_override_stops_headless_launch_with_valid_fallbacks(tmp_path: Path, action: str) -> None:
+    script, selected, fallback = (tmp_path / name for name in ("comp.nk", "selected.exe", "fallback.exe"))
+    for path in (script, selected, fallback):
+        path.touch()
+    missing = tmp_path / "missing.exe"
+    expected_error = f"Nuke executable not found: {missing}"
+    node = _make_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script),
+        "baked_script_path": str(tmp_path / "baked.nk"),
+        "nuke_installation": "Studio Nuke",
+        "nuke_executable": str(missing),
+    }.get
+    config = {
+        "nuke.empty_sidecar_is_error": False,
+        "nuke.executable": str(fallback),
+        "nuke.installations": {"Studio Nuke": {"executable_path": str(selected)}},
+    }
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("execution.installations.auto_discover_installations", return_value=[]),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests(config)
+
+        if action == "render":
+            errors = node.validate_before_node_run()
+            assert errors is not None
+            assert [str(error) for error in errors] == [expected_error]
+            node.process()
+            node._set_status_results.assert_called_once_with(
+                was_successful=False, result_details=f"FAILURE: {expected_error}"
+            )
+            node._handle_failure_exception.assert_called_once()
+        else:
+            result = node._save_baked_copy(MagicMock(), MagicMock())
+            assert not result.success
+            assert result.details == expected_error
+
+    launch.assert_not_called()
+
+
+def test_render_routes_to_failed_when_executable_disappears_after_validation(tmp_path: Path) -> None:
+    # Given a valid launch and a connected Failed output.
+    script = tmp_path / "comp.nk"
+    executable = tmp_path / "Nuke.exe"
+    script.touch()
+    executable.touch()
+    node = _make_node()
+    node.get_parameter_value.side_effect = {"script_path": str(script), "nuke_executable": str(executable)}.get
+    node._handle_failure_exception = type(node)._handle_failure_exception.__get__(node)
+    node.failure_output = MagicMock()
+    node._has_outgoing_connections = MagicMock(return_value=True)
+    config = answer_config_requests({"nuke.empty_sidecar_is_error": False})
+
+    with (
+        patch.object(GriptapeNodes, "handle_request", side_effect=config),
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+    ):
+        errors = node.validate_before_node_run()
+        assert errors is None
+
+        # When the executable disappears before rendering starts.
+        executable.unlink()
+        node.process()
+
+    # Then Status reports the cause and the Failed path handles it without starting Nuke.
+    node._set_status_results.assert_called_once_with(
+        was_successful=False, result_details=f"FAILURE: Nuke executable not found: {executable}"
+    )
+    node._has_outgoing_connections.assert_called_once_with(node.failure_output)
+    provider.assert_not_called()
+
+
+def test_render_reports_unsupported_launch_mode(tmp_path: Path) -> None:
+    script = tmp_path / "comp.nk"
+    script.touch()
+    node = _make_node()
+    node.get_parameter_value.side_effect = {"script_path": str(script), "nuke_installation": "Studio Nuke"}.get
+    config = answer_config_requests(
+        {
+            "nuke.empty_sidecar_is_error": False,
+            "nuke.installations": {"Studio Nuke": {"launch_mode": "shotgrid_flow"}},
+        }
+    )
+
+    with (
+        patch.object(GriptapeNodes, "handle_request", side_effect=config),
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as provider,
+    ):
+        node.process()
+
+    node._set_status_results.assert_called_once_with(
+        was_successful=False, result_details="FAILURE: ShotGrid/Flow launcher not yet implemented"
+    )
+    node._handle_failure_exception.assert_called_once()
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["render", "bake"])
+@pytest.mark.parametrize("source", ["override", "global", "selected-direct", "selected-custom"])
+def test_headless_direct_launch_rejects_relative_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str, source: str
+) -> None:
+    script = tmp_path / "comp.nk"
+    script.touch()
+    (tmp_path / "Nuke.exe").touch()
+    monkeypatch.chdir(tmp_path)
+    selected = source.startswith("selected")
+    node = _make_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script),
+        "baked_script_path": str(tmp_path / "baked.nk"),
+        "nuke_installation": "Studio" if selected else "",
+        "nuke_executable": "Nuke.exe" if source == "override" else "",
+    }.get
+    config = {
+        "nuke.empty_sidecar_is_error": False,
+        "nuke.executable": "Nuke.exe",
+        "nuke.installations": {
+            "Studio": {
+                "executable_path": "Nuke.exe",
+                "launch_mode": "custom" if source.endswith("custom") else "direct",
+            }
+        },
+    }
+    with (
+        patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
+        patch("execution.installations.auto_discover_installations", return_value=[]),
+        patch("execution.direct.subprocess.Popen") as launch,
+    ):
+        engine.handle_request.side_effect = answer_config_requests(config)
+
+        if action == "render":
+            errors = node.validate_before_node_run()
+            assert errors is not None and len(errors) == 1
+            assert isinstance(errors[0], ValueError)
+            assert "absolute path" in str(errors[0])
+            node.process()
+            node._set_status_results.assert_called_once_with(
+                was_successful=False, result_details=f"FAILURE: {errors[0]}"
+            )
+            node._handle_failure_exception.assert_called_once()
+        else:
+            result = node._save_baked_copy(MagicMock(), MagicMock())
+            assert not result.success
+            assert "absolute path" in result.details
+            assert "Nuke.exe" in result.details
+
+    launch.assert_not_called()
+
+
+@pytest.fixture
+def nuke_executable(tmp_path: Path) -> Path:
+    executable = tmp_path / "Nuke16.0.exe"
+    executable.touch()
+    return executable
+
+
 class TestProcess:
     @pytest.mark.parametrize(
         ("frame_start", "frame_end", "expected_range"),
@@ -1261,7 +1740,12 @@ class TestProcess:
         ids=["zero-start", "zero-end", "unset-start", "unset-end", "blank-start", "blank-end"],
     )
     def test_manifest_preserves_explicit_frames_and_defaults_unset_frames(
-        self, tmp_path: Path, frame_start: int | str | None, frame_end: int | str | None, expected_range: list[int]
+        self,
+        tmp_path: Path,
+        nuke_executable: Path,
+        frame_start: int | str | None,
+        frame_end: int | str | None,
+        expected_range: list[int],
     ) -> None:
         from execution.provider import JobResult, JobStatus
 
@@ -1271,7 +1755,7 @@ class TestProcess:
         node.get_parameter_value = MagicMock(
             side_effect={
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "frame_start": frame_start,
                 "frame_end": frame_end,
             }.get
@@ -1282,7 +1766,7 @@ class TestProcess:
             patch.object(
                 GriptapeNodes,
                 "handle_request",
-                side_effect=_answer_config({"nuke.empty_sidecar_is_error": False}),
+                side_effect=answer_config_requests({"nuke.empty_sidecar_is_error": False}),
             ),
         ):
             provider = mock_provider.return_value
@@ -1297,7 +1781,7 @@ class TestProcess:
         manifest = provider.submit.call_args.args[0]
         assert manifest.frame_range == expected_range
 
-    def test_sets_success_status_on_zero_return_code(self, tmp_path: Path) -> None:
+    def test_sets_success_status_on_zero_return_code(self, tmp_path: Path, nuke_executable: Path) -> None:
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import GriptapeAnnotation
 
@@ -1310,7 +1794,7 @@ class TestProcess:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "frame_start": 1001,
                 "frame_end": 1001,
             }.get(name)
@@ -1341,7 +1825,7 @@ class TestProcess:
             write_result = MagicMock(spec=WriteFileResultSuccess)
             write_result.final_file_path = out_file.as_posix()
 
-            answer_config = _answer_config({})
+            answer_config = answer_config_requests({})
 
             def handle_request(request: object) -> object:
                 if isinstance(request, DeleteFileRequest):
@@ -1361,7 +1845,7 @@ class TestProcess:
         node._handle_failure_exception.assert_not_called()
 
     def test_nonzero_return_code_keeps_diagnostic_at_warning_level(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, tmp_path: Path, nuke_executable: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
         from execution.provider import JobResult, JobStatus
 
@@ -1373,7 +1857,7 @@ class TestProcess:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "frame_start": 1001,
                 "frame_end": 1001,
             }.get(name)
@@ -1392,7 +1876,7 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
             caplog.at_level(logging.WARNING, logger="griptape_nodes.nuke"),
         ):
-            MockGT.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": False})
+            MockGT.handle_request.side_effect = answer_config_requests({"nuke.empty_sidecar_is_error": False})
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-456"
             instance.result.return_value = fake_result
@@ -1406,7 +1890,7 @@ class TestProcess:
         assert "Error: missing licence" in call_kwargs["result_details"]
         node._handle_failure_exception.assert_called_once()
 
-    def test_applies_zero_float_knob_override(self, tmp_path: Path) -> None:
+    def test_applies_zero_float_knob_override(self, tmp_path: Path, nuke_executable: Path) -> None:
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import ExposedKnob
 
@@ -1428,7 +1912,7 @@ class TestProcess:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "frame_start": 1001,
                 "frame_end": 1001,
                 "Grade1_multiply": 0.0,
@@ -1447,7 +1931,7 @@ class TestProcess:
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as MockGT,
         ):
-            MockGT.handle_request.side_effect = _answer_config({"nuke.empty_sidecar_is_error": False})
+            MockGT.handle_request.side_effect = answer_config_requests({"nuke.empty_sidecar_is_error": False})
             instance = MockProvider.return_value
             instance.submit.return_value = "handle-789"
             instance.result.return_value = fake_result
@@ -1460,7 +1944,7 @@ class TestProcess:
         assert manifest.knob_overrides[0].knob == "multiply"
         assert manifest.knob_overrides[0].value == pytest.approx(0.0)
 
-    def test_mid_loop_failure_still_cleans_up_earlier_files(self, tmp_path: Path) -> None:
+    def test_mid_loop_failure_still_cleans_up_earlier_files(self, tmp_path: Path, nuke_executable: Path) -> None:
         from script_parser.annotation import GriptapeAnnotation
 
         nk_file = tmp_path / "test.nk"
@@ -1474,7 +1958,7 @@ class TestProcess:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "frame_start": 1001,
                 "frame_end": 1001,
             }.get(name)
@@ -1495,7 +1979,7 @@ class TestProcess:
         write_failure = MagicMock(spec=WriteFileResultFailure)
 
         call_count = {"n": 0}
-        answer_config = _answer_config({})
+        answer_config = answer_config_requests({})
 
         def handle_request_side_effect(request: object) -> object:
             if isinstance(request, WriteFileRequest):
@@ -1563,7 +2047,9 @@ class TestSaveBakedCopy:
         assert not result.success
         assert "Open in Nuke" in result.details
 
-    def test_sequence_input_carries_its_range_into_the_bake_manifest(self, tmp_path: Path) -> None:
+    def test_sequence_input_carries_its_range_into_the_bake_manifest(
+        self, tmp_path: Path, nuke_executable: Path
+    ) -> None:
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import GriptapeAnnotation
 
@@ -1577,7 +2063,7 @@ class TestSaveBakedCopy:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "baked_script_path": str(tmp_path / "baked.nk"),
                 "plate": sequence,
             }.get(name)
@@ -1585,7 +2071,9 @@ class TestSaveBakedCopy:
 
         write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
         node._refresh_dynamic_ports(str(nk_file))
-        fake_result = JobResult(handle="handle-bake", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
+        fake_result = JobResult(
+            handle="handle-bake", status=JobStatus.SUCCEEDED, return_code=0, outputs={"baked_script": "baked.nk"}
+        )
 
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
@@ -1602,7 +2090,7 @@ class TestSaveBakedCopy:
         assert plate.path == "/plates/bg.####.exr"
         assert (plate.first, plate.last) == (1001, 1048)
 
-    def test_sequence_output_path_is_sent_in_the_bake_manifest(self, tmp_path: Path) -> None:
+    def test_sequence_output_path_is_sent_in_the_bake_manifest(self, tmp_path: Path, nuke_executable: Path) -> None:
         """A baked copy must point its Write nodes where a render would have written."""
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import GriptapeAnnotation
@@ -1617,14 +2105,16 @@ class TestSaveBakedCopy:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "baked_script_path": str(tmp_path / "baked.nk"),
             }.get(name)
         )
 
         write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
         node._refresh_dynamic_ports(str(nk_file))
-        fake_result = JobResult(handle="h", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
+        fake_result = JobResult(
+            handle="h", status=JobStatus.SUCCEEDED, return_code=0, outputs={"baked_script": "baked.nk"}
+        )
 
         with (
             patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider") as MockProvider,
@@ -1642,7 +2132,7 @@ class TestSaveBakedCopy:
         assert frames.node == "WriteOut"
         assert frames.type == "Sequence"
 
-    def test_single_image_output_is_sent_in_the_bake_manifest(self, tmp_path: Path) -> None:
+    def test_single_image_output_is_sent_in_the_bake_manifest(self, tmp_path: Path, nuke_executable: Path) -> None:
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import GriptapeAnnotation
 
@@ -1657,14 +2147,13 @@ class TestSaveBakedCopy:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "baked_script_path": str(tmp_path / "baked.nk"),
             }.get(name)
         )
 
         write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
         node._refresh_dynamic_ports(str(nk_file))
-        fake_result = JobResult(handle="h", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
         mock_dest_cls = _mock_artifact_to_path_dest("/out/beauty.png")
 
         with (
@@ -1674,7 +2163,9 @@ class TestSaveBakedCopy:
         ):
             instance = MockProvider.return_value
             instance.submit.return_value = "h"
-            instance.result.return_value = fake_result
+            instance.result.return_value = JobResult(
+                handle="h", status=JobStatus.SUCCEEDED, return_code=0, outputs={"baked_script": "baked.nk"}
+            )
 
             result = node._save_baked_copy(MagicMock(), MagicMock())
 
@@ -1683,7 +2174,7 @@ class TestSaveBakedCopy:
         assert beauty.path == "/out/beauty.png"
         assert beauty.type == "ImageArtifact"
 
-    def test_bake_does_not_create_placeholder_output_files(self, tmp_path: Path) -> None:
+    def test_bake_does_not_create_placeholder_output_files(self, tmp_path: Path, nuke_executable: Path) -> None:
         """process() pre-creates placeholders for the runner; a bake renders nothing."""
         from execution.provider import JobResult, JobStatus
         from script_parser.annotation import GriptapeAnnotation
@@ -1700,14 +2191,13 @@ class TestSaveBakedCopy:
         node.get_parameter_value = MagicMock(
             side_effect=lambda name: {
                 "script_path": str(nk_file),
-                "nuke_executable": "/usr/bin/nuke",
+                "nuke_executable": str(nuke_executable),
                 "baked_script_path": str(tmp_path / "baked.nk"),
             }.get(name)
         )
 
         write_sidecar(str(nk_file.with_suffix(".gt.json")), str(nk_file), annotations)
         node._refresh_dynamic_ports(str(nk_file))
-        fake_result = JobResult(handle="h", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={})
         mock_dest_cls = _mock_artifact_to_path_dest("/out/beauty.png")
 
         with (
@@ -1717,15 +2207,24 @@ class TestSaveBakedCopy:
         ):
             instance = MockProvider.return_value
             instance.submit.return_value = "h"
-            instance.result.return_value = fake_result
+            instance.result.return_value = JobResult(
+                handle="h", status=JobStatus.SUCCEEDED, return_code=0, outputs={"baked_script": "baked.nk"}
+            )
 
-            node._save_baked_copy(MagicMock(), MagicMock())
+            result = node._save_baked_copy(MagicMock(), MagicMock())
 
+        assert result.success
         node._write_scratch_file.assert_not_called()
 
 
 class TestScriptPathMacroResolution:
     """Issue #153: a Script Path carrying a project macro must resolve, not be used literally."""
+
+    @pytest.fixture(autouse=True)
+    def _no_nuke_config(self) -> Iterator[None]:
+        with patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine:
+            engine.handle_request.side_effect = answer_config_requests({})
+            yield
 
     @pytest.fixture(autouse=True)
     def _no_flow_variables(self):  # noqa: ANN202
@@ -1754,22 +2253,16 @@ class TestScriptPathMacroResolution:
         nk_file.write_text("")
 
         node = _make_node()
-        node.get_parameter_value = MagicMock(return_value="{workspace_dir}/comp.nk")
-        node._resolve_nuke_exe = MagicMock(return_value=None)
+        node.get_parameter_value.side_effect = {"script_path": "{workspace_dir}/comp.nk"}.get
 
         with patch("nuke_nodes.script_path.GriptapeNodes", self._fake_engine(str(nk_file))):
             result = node._open_in_nuke(MagicMock(), MagicMock())
 
-        # Resolution succeeded, so the failure is now about the missing Nuke exe,
-        # not about script_path being unset or absent.
-        assert "script_path is not set" not in result.details
-        assert "Nuke executable not found" in result.details
+        assert "Nuke executable is not configured for this direct launch" in result.details
 
     def test_validate_reports_the_resolved_path_not_the_template(self, tmp_path: Path) -> None:
         node = _make_node()
-        node.get_parameter_value = MagicMock(return_value="{workspace_dir}/missing.nk")
-        node._resolve_nuke_exe = MagicMock(return_value=None)
-        node._ensure_annotations = MagicMock()
+        node.get_parameter_value.side_effect = {"script_path": "{workspace_dir}/missing.nk"}.get
 
         missing = tmp_path / "missing.nk"
         with patch("nuke_nodes.script_path.GriptapeNodes", self._fake_engine(str(missing))):
@@ -1778,19 +2271,18 @@ class TestScriptPathMacroResolution:
         not_found = [e for e in errors if isinstance(e, FileNotFoundError)]
         assert len(not_found) == 1
         assert "{workspace_dir}" not in str(not_found[0])
-        assert str(missing) in str(not_found[0])
+        assert missing.as_posix() in str(not_found[0])
 
     def test_open_in_nuke_names_the_resolved_path_when_the_script_is_missing(self, tmp_path: Path) -> None:
         missing = tmp_path / "gone.nk"
 
         node = _make_node()
         node.get_parameter_value = MagicMock(return_value="{workspace_dir}/gone.nk")
-        node._resolve_nuke_exe = MagicMock(return_value=None)
 
         with patch("nuke_nodes.script_path.GriptapeNodes", self._fake_engine(str(missing))):
             result = node._open_in_nuke(MagicMock(), MagicMock())
 
-        assert str(missing) in result.details
+        assert missing.as_posix() in result.details
         assert "{workspace_dir}" not in result.details
 
     def test_save_baked_copy_names_the_resolved_path_when_the_script_is_missing(self, tmp_path: Path) -> None:
@@ -1798,12 +2290,11 @@ class TestScriptPathMacroResolution:
 
         node = _make_node()
         node.get_parameter_value = MagicMock(return_value="{workspace_dir}/gone.nk")
-        node._ensure_annotations = MagicMock()
 
         with patch("nuke_nodes.script_path.GriptapeNodes", self._fake_engine(str(missing))):
             result = node._save_baked_copy(MagicMock(), MagicMock())
 
-        assert str(missing) in result.details
+        assert missing.as_posix() in result.details
         assert "{workspace_dir}" not in result.details
 
     def test_after_value_set_refreshes_ports_with_the_resolved_path(self, tmp_path: Path) -> None:
@@ -1818,7 +2309,7 @@ class TestScriptPathMacroResolution:
         with patch("nuke_nodes.script_path.GriptapeNodes", self._fake_engine(str(nk_file))):
             node.after_value_set(mock_param, "{workspace_dir}/comp.nk")
 
-        node._refresh_dynamic_ports.assert_called_once_with(str(nk_file))
+        node._refresh_dynamic_ports.assert_called_once_with(nk_file.as_posix())
 
     def test_validate_resolves_a_flow_variable_that_aprocess_would_have_substituted(self, tmp_path: Path) -> None:
         nk_file = tmp_path / "sh010" / "comp.nk"
@@ -1826,9 +2317,7 @@ class TestScriptPathMacroResolution:
         nk_file.write_text("")
 
         node = _make_node()
-        node.get_parameter_value = MagicMock(return_value="{workspace_dir}/{shot}/comp.nk")
-        node._resolve_nuke_exe = MagicMock(return_value=None)
-        node._ensure_annotations = MagicMock()
+        node.get_parameter_value.side_effect = {"script_path": "{workspace_dir}/{shot}/comp.nk"}.get
 
         with (
             patch("nuke_nodes.script_path.GriptapeNodes", self._fake_engine(f"{tmp_path}/{{shot}}")),
@@ -1849,9 +2338,7 @@ class TestScriptPathMacroResolution:
         )
 
         node = _make_node()
-        node.get_parameter_value = MagicMock(return_value="{shot}/comp.nk")
-        node._resolve_nuke_exe = MagicMock(return_value=None)
-        node._ensure_annotations = MagicMock()
+        node.get_parameter_value.side_effect = {"script_path": "{shot}/comp.nk"}.get
 
         engine = MagicMock()
         engine.handle_request.return_value = GetPathForMacroResultFailure(

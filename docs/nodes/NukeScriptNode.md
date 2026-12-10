@@ -68,7 +68,7 @@ Shown as **Refresh UI**. Re-reads the installations and the `.gt.json` file. Cli
 
 ### nuke_executable
 
-Shown as **Nuke Executable (override)**, in the **Advanced** group, which starts collapsed. A full path to a Nuke program. **Open in Nuke** always uses it. Renders and baked copies use it only when the **Nuke Version** list says "(none configured)", because a Nuke Version is always selected once any Nuke is found. See [Choosing which Nuke runs](../guides/nuke-setup.md#choosing-which-nuke-runs).
+Shown as **Nuke Executable (override)**, in the **Advanced** group, which starts collapsed. An absolute path to a Nuke program. When set, **Open in Nuke**, renders, and **Save Baked Copy** launch it directly with global Nuke settings. Leave it blank to use the selected **Nuke Version**, or the `nuke.executable` Engine Setting when no installation is selected. See [Choosing which Nuke runs](../guides/nuke-setup.md#choosing-which-nuke-runs).
 
 ### baked_script_path
 
@@ -89,7 +89,7 @@ Shown in the **Status** group. Reports whether the render completed, which outpu
 ## Edge cases
 
 - Decimal controls accept values from -10 to 10 only. Whole-number controls have no limit.
-- When a **Nuke Version** is selected, renders and baked copies ignore `nuke_executable`, but a render still needs the path to exist.
+- If the override points to a missing executable, the action reports the path and stops.
 - If you save the `.nk` after annotating it, the node warns that the sidecar is stale. Rendering and baking can continue if the saved annotations match the current ports and controls. Review the annotations in Nuke, then click **Refresh UI**. See [When the script changes](../guides/annotator-panel.md#when-the-script-changes).
 - Knobs exposed on a node that is marked as an input or output do not appear as controls.
 - Outputs marked `ThreeDUrlArtifact` are skipped and stay empty.

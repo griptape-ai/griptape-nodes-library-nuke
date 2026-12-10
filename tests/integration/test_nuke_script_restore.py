@@ -28,6 +28,11 @@ from griptape_nodes.retained_mode.events.library_events import (
     RegisterLibraryFromFileRequest,
     RegisterLibraryFromFileResultSuccess,
 )
+from griptape_nodes.retained_mode.events.node_events import (
+    SendNodeMessageRequest,
+    SendNodeMessageResultFailure,
+    SendNodeMessageResultSuccess,
+)
 from griptape_nodes.retained_mode.events.parameter_events import (
     AddParameterToNodeRequest,
     AddParameterToNodeResultSuccess,
@@ -38,6 +43,7 @@ from griptape_nodes.retained_mode.events.variable_events import CreateVariableRe
 from griptape_nodes.retained_mode.events.workflow_events import SaveWorkflowRequest, SaveWorkflowResultSuccess
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 
+from execution.installations import HeadlessLaunch
 from execution.provider import JobResult, JobStatus
 from nuke_runner.manifest import JobManifest, KnobOverride
 from script_parser.annotation import GriptapeAnnotation
@@ -144,7 +150,7 @@ def test_reopening_a_workflow_with_stale_annotations_warns_and_preserves_ports(
     manifests: list[JobManifest] = []
 
     class FakeProvider:
-        def __init__(self, **_kwargs) -> None:
+        def __init__(self, _launch: HeadlessLaunch) -> None:
             self.outputs: dict[str, str] = {}
 
         def submit(self, manifest: JobManifest) -> str:
@@ -181,6 +187,95 @@ def test_reopening_a_workflow_with_stale_annotations_warns_and_preserves_ports(
     assert manifests[-1].knob_overrides == [KnobOverride(node="Bg", knob="color", value=0.5)]
 
 
+def test_refresh_preserves_ports_and_connections_until_sidecar_names_are_valid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Given a node with a connected output and a saved knob value.
+    monkeypatch.setenv("GTN_CONFIG_ENABLE_WORKSPACE_FILE_WATCHING", "false")
+    script = tmp_path / "constant_write.nk"
+    sidecar = script.with_suffix(".gt.json")
+    shutil.copyfile(FIXTURES / script.name, script)
+    shutil.copyfile(FIXTURES / sidecar.name, sidecar)
+    registered = GriptapeNodes.handle_request(
+        RegisterLibraryFromFileRequest(file_path=str(ROOT / "griptape-nodes-library.json"))
+    )
+    assert isinstance(registered, RegisterLibraryFromFileResultSuccess), registered
+    opened = GriptapeNodes.handle_request(OpenWorkflowRequest(display_name="Sidecar refresh"))
+    assert isinstance(opened, OpenWorkflowResultSuccess), opened
+    engine = GriptapeNodes.get_instance()
+    workflow = engine.open_workflows.find(opened.open_workflow.workflow_id)
+    assert workflow is not None
+    with engine.bind_workflow(workflow):
+        flow = GriptapeNodes.handle_request(CreateFlowRequest(parent_flow_name=None, flow_name="Main"))
+        assert isinstance(flow, CreateFlowResultSuccess), flow
+        create_node("NukeScriptNode", "Render", flow.flow_name)
+        create_node("NukeEndFlow", "End", flow.flow_name)
+        script_set = GriptapeNodes.handle_request(
+            SetParameterValueRequest(node_name="Render", parameter_name="script_path", value=script.as_posix())
+        )
+        assert isinstance(script_set, SetParameterValueResultSuccess), script_set
+        override_set = GriptapeNodes.handle_request(
+            SetParameterValueRequest(node_name="Render", parameter_name="Bg_color", value=0.5)
+        )
+        assert isinstance(override_set, SetParameterValueResultSuccess), override_set
+        added = GriptapeNodes.handle_request(
+            AddParameterToNodeRequest(
+                node_name="End",
+                parameter_name="image",
+                input_types=["ImageArtifact"],
+                type="ImageArtifact",
+                default_value=None,
+                tooltip="",
+                mode_allowed_output=False,
+            )
+        )
+        assert isinstance(added, AddParameterToNodeResultSuccess), added
+        connect("Render", "constantoutput", "End", "image")
+        node = engine.node_manager.get_node_by_name_in(workflow, "Render")
+        output = node.get_parameter_by_name("constantoutput")
+        group = node.get_group_by_name_or_element_id("Outputs")
+        control = node.get_parameter_by_name("Bg_color")
+        assert output is not None and group is not None and control is not None
+        group_names = list(node.metadata["_nuke_dynamic_groups"])
+
+        # When Refresh UI reads a sidecar with a name the engine cannot add.
+        contents = json.loads(sidecar.read_text(encoding="utf-8"))
+        contents["annotations"][0]["gt_name"] = "beauty pass"
+        sidecar.write_text(json.dumps(contents), encoding="utf-8")
+        rejected = GriptapeNodes.handle_request(
+            SendNodeMessageRequest(
+                node_name="Render", optional_element_name="refresh_ui", message_type="on_click", message=None
+            )
+        )
+
+        # Then the live interface and its connection survive.
+        assert isinstance(rejected, SendNodeMessageResultFailure), rejected
+        assert "beauty pass" in str(rejected.result_details)
+        assert node.get_parameter_by_name("constantoutput") is output
+        assert node.get_group_by_name_or_element_id("Outputs") is group
+        assert node.get_parameter_by_name("Bg_color") is control
+        assert node.get_parameter_value("Bg_color") == 0.5
+        assert node.metadata["_nuke_dynamic_groups"] == group_names
+        warning = node.get_message_by_name_or_element_id("annotation_warning")
+        assert warning is not None and not warning.hide
+        assert "beauty pass" in warning.value
+        connections = GriptapeNodes.handle_request(ListConnectionsForNodeRequest(node_name="Render"))
+        assert isinstance(connections, ListConnectionsForNodeResultSuccess), connections
+        assert OutgoingConnection("constantoutput", "End", "image") in connections.outgoing_connections
+
+        contents["annotations"][0]["gt_name"] = "beauty_pass"
+        sidecar.write_text(json.dumps(contents), encoding="utf-8")
+        refreshed = GriptapeNodes.handle_request(
+            SendNodeMessageRequest(
+                node_name="Render", optional_element_name="refresh_ui", message_type="on_click", message=None
+            )
+        )
+        assert isinstance(refreshed, SendNodeMessageResultSuccess), refreshed
+        assert node.get_parameter_by_name("beauty_pass") is not None
+        assert node.get_parameter_by_name("constantoutput") is None
+        assert warning.hide and warning.value == ""
+
+
 @pytest.mark.skipif(not os.environ.get("NUKE_EXECUTABLE"), reason="NUKE_EXECUTABLE not set")
 def test_real_sequence_rerender_keeps_destination_and_outside_range_frames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -213,6 +308,7 @@ def test_real_sequence_rerender_keeps_destination_and_outside_range_frames(
         node = engine.node_manager.get_node_by_name_in(workflow, "Render")
         for param, value in {
             "script_path": script.as_posix(),
+            "nuke_executable": os.environ["NUKE_EXECUTABLE"],
             "frame_start": 1,
             "frame_end": 2,
         }.items():
@@ -220,21 +316,20 @@ def test_real_sequence_rerender_keeps_destination_and_outside_range_frames(
                 SetParameterValueRequest(node_name="Render", parameter_name=param, value=value)
             )
             assert isinstance(result, SetParameterValueResultSuccess), result
-        with patch.object(node, "_resolve_nuke_exe", return_value=os.environ["NUKE_EXECUTABLE"], create=False):
-            first = GriptapeNodes.handle_request(StartFlowRequest(flow_name=flow.flow_name))
-            assert isinstance(first, StartFlowResultSuccess), first
-            sequence = node.parameter_output_values["frames"]
-            assert isinstance(sequence, Sequence)
-            assert sequence.present_numbers == {1, 2}
-            second_frame = Path(sequence.entries[1].path)
-            original_bytes = second_frame.read_bytes()
-            shortened = GriptapeNodes.handle_request(
-                SetParameterValueRequest(node_name="Render", parameter_name="frame_end", value=1)
-            )
-            assert isinstance(shortened, SetParameterValueResultSuccess), shortened
-            rerun = GriptapeNodes.handle_request(StartFlowRequest(flow_name=flow.flow_name))
-            assert isinstance(rerun, StartFlowResultSuccess), rerun
-            updated = node.parameter_output_values["frames"]
+        first = GriptapeNodes.handle_request(StartFlowRequest(flow_name=flow.flow_name))
+        assert isinstance(first, StartFlowResultSuccess), first
+        sequence = node.parameter_output_values["frames"]
+        assert isinstance(sequence, Sequence)
+        assert sequence.present_numbers == {1, 2}
+        second_frame = Path(sequence.entries[1].path)
+        original_bytes = second_frame.read_bytes()
+        shortened = GriptapeNodes.handle_request(
+            SetParameterValueRequest(node_name="Render", parameter_name="frame_end", value=1)
+        )
+        assert isinstance(shortened, SetParameterValueResultSuccess), shortened
+        rerun = GriptapeNodes.handle_request(StartFlowRequest(flow_name=flow.flow_name))
+        assert isinstance(rerun, StartFlowResultSuccess), rerun
+        updated = node.parameter_output_values["frames"]
     assert isinstance(updated, Sequence)
     assert updated.present_numbers == {1}
     assert Path(updated.directory) == second_frame.parent

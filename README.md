@@ -75,7 +75,7 @@ Write nodes annotated as outputs surface in the **Outputs** group after the node
 
 | Parameter                  | Description                                                                                                                         |
 |----------------------------|-------------------------------------------------------------------------------------------------------------------------------------|
-| Nuke Executable (override) | Absolute path to a Nuke binary; overrides the Engine Settings selection for this node only.                                         |
+| Nuke Executable (override) | Absolute path to a Nuke executable for Open in Nuke, renders, and baked copies. Takes precedence over Nuke Version.                  |
 | Baked Script Output Path   | Destination for a baked copy of the `.nk`.                                                                                          |
 | Save Baked Copy            | Writes a copy of the script with all current parameter values baked into the knobs — useful for archiving or manual inspection.     |
 
@@ -93,9 +93,9 @@ The library scans standard install locations on startup and populates the **Nuke
 
 It also checks `PATH` for executables named `Nuke` or `nuke`. Click **Refresh UI** on the node to re-run discovery after installing a new version.
 
-### Manual configuration via Engine Settings
+### Manual configuration
 
-For installs in non-standard locations, add entries to the `nuke.installations` key in Engine Settings:
+For installs in non-standard locations, edit `nuke.installations` in the engine's `griptape_nodes_config.json`. Restart the engine after editing the file, then click **Refresh UI** on existing Nuke Script nodes. See [Setting up Nuke](docs/guides/nuke-setup.md#adding-nuke-from-another-location) for the file location and wrapper examples.
 
 ```json
 {
@@ -114,7 +114,7 @@ For installs in non-standard locations, add entries to the `nuke.installations` 
 | Field                    | Required | Description                                                                        |
 |--------------------------|----------|------------------------------------------------------------------------------------|
 | `display_name`           | yes      | Label shown in the **Nuke Version** dropdown                                       |
-| `executable_path`        | yes      | Absolute path to the Nuke binary                                                   |
+| `executable_path`        | for direct launches | Absolute path to the Nuke binary. See [Choosing which Nuke runs](docs/guides/nuke-setup.md#choosing-which-nuke-runs). |
 | `annotator_nuke_version` | no       | Nuke major version; controls which Annotator panel build is loaded (default: `16`) |
 | `env_overrides`          | no       | Extra environment variables merged into the Nuke subprocess                        |
 | `notes`                  | no       | Free-text notes; not used at runtime                                               |
@@ -123,7 +123,7 @@ For installs in non-standard locations, add entries to the `nuke.installations` 
 
 | Key               | Description                                                            |
 |-------------------|------------------------------------------------------------------------|
-| `nuke.executable` | Fallback Nuke binary path used when no installation entry is selected  |
+| `nuke.executable` | Absolute path to the fallback Nuke binary. See [Choosing which Nuke runs](docs/guides/nuke-setup.md#choosing-which-nuke-runs). |
 | `nuke.env`        | Global environment variables injected into every Nuke subprocess       |
 | `nuke.nuke_path`  | List of extra directories appended to `NUKE_PATH` for every invocation |
 
