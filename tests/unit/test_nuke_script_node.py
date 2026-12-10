@@ -47,7 +47,7 @@ from nuke_nodes.nuke_script_node import (
 )
 from script_parser.annotation import GriptapeAnnotation
 from script_parser.sidecar import write_sidecar
-from tests.unit.nuke_script_node_fakes import answer_config_requests
+from tests.unit.nuke_script_node_fakes import answer_config_requests, click_open_in_nuke
 from tests.unit.nuke_script_node_fakes import make_nuke_script_node as _make_node
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -946,7 +946,7 @@ class TestRenderOutcomes:
             patch("execution.direct.subprocess.Popen") as launch,
         ):
             engine.handle_request.side_effect = answer_config_requests({})
-            result = render_node._open_in_nuke(MagicMock(), MagicMock())
+            result = click_open_in_nuke(render_node)
 
         assert result.success
         launch.assert_called_once()
@@ -1356,8 +1356,7 @@ def test_panel_license_is_passed_to_each_action_without_writing_it_to_manifests(
                 was_successful=True, result_details="Script ran. No outputs were rendered."
             )
         else:
-            button = node._open_in_nuke if action == "open" else node._save_baked_copy
-            result = button(MagicMock(), MagicMock())
+            result = click_open_in_nuke(node) if action == "open" else node._save_baked_copy(MagicMock(), MagicMock())
             assert result.success, result.details
 
     assert secret_requests == [GetSecretValueRequest(key="FOUNDRY_LICENSE", should_error_on_not_found=False)]
@@ -1713,8 +1712,7 @@ def test_explicit_executable_override_bypasses_invalid_installations(tmp_path: P
             assert errors is None
             node.process()
         else:
-            button_callback = node._open_in_nuke if action == "open" else node._save_baked_copy
-            result = button_callback(MagicMock(), MagicMock())
+            result = click_open_in_nuke(node) if action == "open" else node._save_baked_copy(MagicMock(), MagicMock())
             assert result.success, result.details
 
     if action == "open":

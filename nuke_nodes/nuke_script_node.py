@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import atexit
+import contextlib
+import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -8,10 +12,11 @@ import pathlib
 import shutil
 import stat
 import tempfile
+import threading
 import urllib.request
 import uuid
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
 from griptape_nodes.common.macro_parser import ParsedMacro
@@ -106,6 +111,10 @@ _ENV_SETTING = "nuke.env"
 # Fallback Nuke binary when neither the nuke_executable parameter nor an installation is set.
 _EXECUTABLE_SETTING = "nuke.executable"
 
+# Probing `--version` starts a process, so a version is reused until the executable or its environment
+# changes, or Refresh UI clears it for a launcher that now starts a different Nuke.
+_nuke_majors: dict[tuple[str, int, str], int] = {}
+
 _TEMP_SUFFIX: dict[str, str] = {
     "ThreeDUrlArtifact": ".obj",
     "GLTFUrlArtifact": ".glb",
@@ -129,6 +138,20 @@ def _normalise_license_key(env: Mapping[str, str]) -> dict[str, str]:
         _FOUNDRY_LICENSE_VAR if key.upper() == _FOUNDRY_LICENSE_VAR.upper() else key: value
         for key, value in env.items()
     }
+
+
+def _nuke_major_key(executable_path: str, env: Mapping[str, str]) -> tuple[str, int, str]:
+    # A digest rather than the env itself, which carries the Foundry licence.
+    env_digest = hashlib.sha256(json.dumps(sorted(env.items())).encode()).hexdigest()
+    return (os.path.realpath(executable_path), os.stat(executable_path).st_mtime_ns, env_digest)
+
+
+class _AnnotatorLaunch(NamedTuple):
+    executable_path: str
+    script_path: str
+    env: dict[str, str]
+    nuke_path_dirs: list[str]
+    overrides: list[KnobOverride]
 
 
 class _NukeLaunchTarget(NamedTuple):
@@ -351,6 +374,7 @@ class NukeScriptNode(SuccessFailureNode):
         super().__init__(name, metadata)
         self._dynamic_param_names: list[str] = []
         self._dynamic_group_names: list[str] = []
+        self._version_probe: threading.Thread | None = None
 
         script_path_param = ParameterString(
             name="script_path",
@@ -432,6 +456,10 @@ class NukeScriptNode(SuccessFailureNode):
                 on_click=self._open_in_nuke,
             )
         )
+        self._open_in_nuke_error = ParameterMessage(
+            name="open_in_nuke_error", variant="error", title="Open in Nuke", value="", hide=True
+        )
+        self.add_node_element(self._open_in_nuke_error)
         self.add_parameter(
             ParameterButton(
                 name="refresh_ui",
@@ -504,6 +532,13 @@ class NukeScriptNode(SuccessFailureNode):
         button: Button,  # noqa: ARG002
         details: ButtonDetailsMessagePayload,  # noqa: ARG002
     ) -> NodeMessageResult:
+        if self._version_probe is not None and self._version_probe.is_alive():
+            return NodeMessageResult(
+                success=False,
+                details="Open in Nuke is still asking Nuke for its version. Nuke opens when it answers.",
+                altered_workflow_state=False,
+            )
+        self._set_open_in_nuke_error("")
         resolution = self._resolve_script_path()
         if resolution.path is None or not os.path.exists(resolution.path):
             return NodeMessageResult(success=False, details=describe_failure(resolution))
@@ -514,20 +549,89 @@ class NukeScriptNode(SuccessFailureNode):
         except (ValueError, OSError) as exc:
             return NodeMessageResult(success=False, details=str(exc), altered_workflow_state=False)
 
-        nuke_path_dirs: list[str] = list(_get_config_value(_NUKE_PATH_SETTING) or [])
-        env = self._build_env(target.installation)
-        nuke_major = parse_nuke_version_output(DirectSubprocessProvider.version_output(target.executable_path, env))
-        if not nuke_major:
-            return NodeMessageResult(
-                success=False,
-                details=(
-                    f"Could not read a Nuke version from `{target.executable_path} --version`. "
+        launch = _AnnotatorLaunch(
+            executable_path=target.executable_path,
+            script_path=script_path,
+            env=self._build_env(target.installation),
+            nuke_path_dirs=list(_get_config_value(_NUKE_PATH_SETTING) or []),
+            overrides=self._build_knob_overrides(self._load_annotations(script_path).expose_knobs),
+        )
+        key = _nuke_major_key(launch.executable_path, launch.env)
+        nuke_major = _nuke_majors.get(key, 0)
+        if nuke_major:
+            return self._launch_annotator(launch, nuke_major)
+
+        # Button clicks run on the engine's event loop, and the probe can take its full timeout.
+        self._version_probe = threading.Thread(
+            target=self._probe_and_launch_annotator,
+            args=(launch, key, _nuke_majors, self._open_in_nuke_error_reporter()),
+            name="nuke-version-probe",
+            daemon=True,
+        )
+        self._version_probe.start()
+        return NodeMessageResult(
+            success=True,
+            details=(
+                f"Asking `{target.executable_path} --version` for the Nuke version, "
+                "then opening Nuke with the Griptape Annotator panel. "
+                "Open it from Panels > Griptape Annotator, annotate your script, "
+                "then save the .gt.json sidecar. "
+                "Back in Griptape, click Refresh UI to pick up the changes."
+            ),
+            altered_workflow_state=False,
+        )
+
+    def _probe_and_launch_annotator(
+        self,
+        launch: _AnnotatorLaunch,
+        key: tuple[str, int, str],
+        nuke_majors: dict[tuple[str, int, str], int],
+        report_error: Callable[[str], object],
+    ) -> None:
+        try:
+            output = DirectSubprocessProvider.version_output(launch.executable_path, launch.env)
+            nuke_major = parse_nuke_version_output(output)
+            if not nuke_major:
+                report_error(
+                    f"Could not read a Nuke version from `{launch.executable_path} --version`. "
                     "Open in Nuke needs it to choose the Griptape Annotator build. "
                     "Check that the executable runs Nuke 10 to 30."
-                ),
-                altered_workflow_state=False,
-            )
+                )
+                return
+            # Refresh UI replaces this cache, so it forgets the answer of a probe it outlived.
+            nuke_majors[key] = nuke_major
+            result = self._launch_annotator(launch, nuke_major)
+        except Exception as exc:
+            _logger.exception("Open in Nuke failed for %s", launch.executable_path)
+            report_error(f"Open in Nuke failed: {exc}")
+            return
+        if not result.success:
+            report_error(result.details)
 
+    def _open_in_nuke_error_reporter(self) -> Callable[[str], object]:
+        """Return a thread-safe way to show an Open in Nuke error on this node from the engine's loop."""
+        context = contextvars.copy_context()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return lambda message: context.run(self._show_open_in_nuke_error, message)
+
+        def report(message: str) -> None:
+            # The loop is closed once the engine shuts down, and there is no node left to show it on.
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self._show_open_in_nuke_error, message, context=context)
+
+        return report
+
+    def _show_open_in_nuke_error(self, message: str) -> None:
+        self._set_open_in_nuke_error(message)
+        # The engine sends element changes when a request finishes, and none is running now.
+        self.emit_parameter_changes()
+
+    @staticmethod
+    def _launch_annotator(launch: _AnnotatorLaunch, nuke_major: int) -> NodeMessageResult:
+        env = dict(launch.env)
+        nuke_path_dirs = launch.nuke_path_dirs
         try:
             plugin_path = get_plugin_path(nuke_major)
             plugin_path_str = str(plugin_path).replace("\\", "/")
@@ -542,11 +646,8 @@ class NukeScriptNode(SuccessFailureNode):
             if nuke_path_dirs:
                 env["NUKE_PATH"] = os.pathsep.join(nuke_path_dirs)
 
-        sidecar = self._load_annotations(script_path)
-        overrides = self._build_knob_overrides(sidecar.expose_knobs)
-
         try:
-            cmd = _build_open_in_nuke_launch(target.executable_path, script_path, overrides)
+            cmd = _build_open_in_nuke_launch(launch.executable_path, launch.script_path, launch.overrides)
             DirectSubprocessProvider.launch_gui(cmd, env)
         except OSError as exc:
             return NodeMessageResult(success=False, details=str(exc))
@@ -562,6 +663,14 @@ class NukeScriptNode(SuccessFailureNode):
             altered_workflow_state=False,
         )
 
+    def _set_open_in_nuke_error(self, message: str) -> None:
+        element = self._open_in_nuke_error
+        if element.value != message:
+            element.value = message
+        hidden = not message
+        if element.hide != hidden:
+            element.hide = hidden
+
     # ------------------------------------------------------------------
     # Dynamic port management
     # ------------------------------------------------------------------
@@ -571,6 +680,8 @@ class NukeScriptNode(SuccessFailureNode):
         button: Button,  # noqa: ARG002
         details: ButtonDetailsMessagePayload,  # noqa: ARG002
     ) -> NodeMessageResult:
+        global _nuke_majors  # noqa: PLW0603
+        _nuke_majors = {}
         try:
             self._refresh_installation_choices()
         except NukeInstallationConfigError as exc:
