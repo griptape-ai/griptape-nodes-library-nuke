@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import sys
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +13,6 @@ from execution.installations import (
     LaunchMode,
     NukeInstallation,
     auto_discover_installations,
-    detect_nuke_major,
     find_installation,
     merged_installations,
     parse_nuke_version_output,
@@ -312,40 +311,11 @@ def test_auto_discover_installations_wraps_discovery():
     assert result[0].launch_mode == LaunchMode.DIRECT
 
 
-@pytest.mark.parametrize(
-    ("path", "major"),
-    [("/opt/NUKE15/Nuke17.0", 17), ("/opt/NUKE15/bin/nuke", 15)],
-    ids=["executable-wins", "versioned-parent"],
-)
-def test_auto_discover_parses_annotator_version_from_path(path: str, major: int) -> None:
-    with patch("publish_gizmo.nuke_discovery.discover_nuke_executables", return_value=[path]):
+def test_auto_discover_leaves_the_annotator_version_to_the_executable() -> None:
+    with patch("publish_gizmo.nuke_discovery.discover_nuke_executables", return_value=["/opt/Nuke16.0v3/nuke16"]):
         result = auto_discover_installations()
 
-    assert result[0].annotator_nuke_version == major
-
-
-@pytest.mark.parametrize(
-    ("path", "major"),
-    [
-        pytest.param(PurePosixPath("/mnt/nuke2024_share/bin/nuke"), 0, id="year-in-share-name"),
-        pytest.param(PurePosixPath("/mnt/nuke17_share/bin/nuke"), 0, id="major-in-share-name"),
-        pytest.param(PurePosixPath("/opt/Nuke2024/bin/nuke"), 0, id="out-of-range-name"),
-        pytest.param(PurePosixPath("/opt/Nuke9/bin/nuke"), 0, id="below-range"),
-        pytest.param(PurePosixPath("/opt/Nuke10/bin/nuke"), 10, id="lower-bound"),
-        pytest.param(PurePosixPath("/opt/Nuke30/bin/nuke"), 30, id="upper-bound"),
-        pytest.param(PurePosixPath("/opt/Nuke31/bin/nuke"), 0, id="above-range"),
-        pytest.param(PurePosixPath("/opt/Nuke16.0v7/Nuke2024/bin/nuke"), 16, id="skip-rejected-parent"),
-        pytest.param(PurePosixPath("/opt/Nuke16.0v7/Nuke15.1/bin/nuke"), 15, id="nearest-valid-parent"),
-        pytest.param(PurePosixPath("/Applications/Nuke16.0v7.app/Contents/MacOS/Nuke"), 16, id="macos-bundle"),
-        pytest.param(PureWindowsPath(r"C:\Program Files\Nuke15.1v3\NUKE17.0.EXE"), 17, id="windows-executable-wins"),
-        pytest.param(PurePosixPath("/opt/Nuke17.exe/bin/nuke"), 0, id="exe-suffix-on-parent"),
-        pytest.param(PurePosixPath("/opt/Nuke17.app"), 0, id="app-suffix-on-executable"),
-    ],
-)
-def test_detect_nuke_major_recognises_only_versioned_nuke_names(
-    path: PurePosixPath | PureWindowsPath, major: int
-) -> None:
-    assert detect_nuke_major(path) == major
+    assert result[0].annotator_nuke_version == 0
 
 
 def test_nuke_installation_roundtrip_includes_annotator_version():
@@ -376,6 +346,8 @@ def test_nuke_installation_roundtrip_includes_annotator_version():
         ),
         pytest.param("studio launcher 2.3\nNuke 15.1v3 64 bit x86_64\n", 15, id="after-launcher-banner"),
         pytest.param("Nuke 9.0v8 64 bit\n", 0, id="below-range"),
+        pytest.param("Nuke 10.0v1 64 bit\n", 10, id="lower-bound"),
+        pytest.param("Nuke 30.0v1 64 bit\n", 30, id="upper-bound"),
         pytest.param("Nuke 31.0v1 64 bit\n", 0, id="above-range"),
         pytest.param("Nuke17.0 Copyright (c) 2026\n", 0, id="copyright-line-only"),
         pytest.param("usage: launcher [--version VERSION]\n", 0, id="unrecognised"),
