@@ -57,6 +57,7 @@ def make_nuke_script_node() -> Any:
     )
     node._open_in_nuke_error = ParameterMessage(name="open_in_nuke_error", variant="error", value="", hide=True)
     node._version_probe = None
+    node._pending_click = None
     node.emit_parameter_changes = MagicMock()
     node.metadata = {}
     node.parameter_output_values = MagicMock()
@@ -65,6 +66,7 @@ def make_nuke_script_node() -> Any:
     node.add_parameter = MagicMock(side_effect=lambda parameter: parameters.__setitem__(parameter.name, parameter))
     node.add_node_element = MagicMock()
     node.remove_parameter_element_by_name = MagicMock(side_effect=lambda name: parameters.pop(name, None))
+    node.get_parameter_by_name = MagicMock(side_effect=parameters.get)
     node.get_parameter_value = MagicMock(return_value=None)
     node._clear_execution_status = MagicMock()
     node._set_status_results = MagicMock()
