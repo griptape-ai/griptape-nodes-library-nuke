@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from griptape_nodes.exe_types.param_types.parameter_button import ParameterButton
+from griptape_nodes.retained_mode.engine import engine_scope
 
 from execution.direct import NukeVersionProbeError, sanitize_nuke_launch_env
 from nuke_nodes import nuke_script_node
@@ -433,15 +434,16 @@ def test_open_in_nuke_shows_the_button_loading_while_it_probes(tmp_path: Path, v
 
 def test_open_in_nuke_does_not_save_the_button_loading() -> None:
     with (
+        engine_scope(MagicMock()),
         patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
         patch("execution.installations.auto_discover_installations", return_value=[]),
     ):
         engine.handle_request.side_effect = answer_config_requests({})
         node = nuke_script_node.NukeScriptNode("NukeScriptNode1")
-    button = node.get_parameter_by_name("open_in_nuke")
-    assert isinstance(button, ParameterButton)
+        button = node.get_parameter_by_name("open_in_nuke")
+        assert isinstance(button, ParameterButton)
 
-    button.state = "loading"
+        button.state = "loading"
 
     assert button.ui_options["state"] == "loading"
     assert button.ui_options["loading_label"] == "Checking Nuke version"
