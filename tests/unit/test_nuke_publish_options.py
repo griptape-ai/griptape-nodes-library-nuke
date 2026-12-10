@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pytest
 from griptape_nodes.retained_mode.events.flow_events import GetTopLevelFlowResultSuccess
 from griptape_nodes.retained_mode.events.workflow_events import GetPublishOptionsRequest
 
@@ -20,6 +21,12 @@ def _request(current_selections: dict | None = None, configuration: dict | None 
         current_selections=current_selections,
         configuration=configuration,
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_legacy_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The legacy lookup asks the engine for the workflow's nodes; with no engine there are none."""
+    monkeypatch.setattr("publish_gizmo.publish_config.GriptapeNodes", MagicMock())
 
 
 class TestGetNukePublishOptions:
