@@ -112,6 +112,7 @@ class TestLoadWorkflow:
             "tooltip",
             "settable",
             "hidden",
+            "multiline",
         }
 
     async def test_current_values_come_back_for_both_sides(self, monkeypatch: pytest.MonkeyPatch) -> None:

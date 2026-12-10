@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from griptape_nodes.node_library.advanced_node_library import AdvancedNodeLibrary
 from griptape_nodes.node_library.library_registry import Library, LibrarySchema
-from griptape_nodes.retained_mode.events.base_events import RequestPayload, ResultPayload
+from griptape_nodes.retained_mode.events.app_events import WorkflowOpenedEvent
+from griptape_nodes.retained_mode.events.base_events import AppPayload, RequestPayload, ResultPayload
 from griptape_nodes.retained_mode.events.workflow_events import (
     PublishWorkflowRegisteredEventData,
     PublishWorkflowRequest,
@@ -22,6 +23,8 @@ from publish_gizmo.nuke_publish_options import get_nuke_publish_options
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+    from nuke_nodes.nuke_script_node import NukeScriptNode
 
 logger = logging.getLogger("griptape_nodes")
 
@@ -50,7 +53,8 @@ class NukeLibraryAdvanced(AdvancedNodeLibrary):
         msg = f"Starting to load nodes for '{library_data.name}' library..."
         logger.debug(msg)
 
-    def after_library_nodes_loaded(self, library_data: LibrarySchema, library: Library) -> None:  # noqa: ARG002
+    def after_library_nodes_loaded(self, library_data: LibrarySchema, library: Library) -> None:
+        self._library = library
         GriptapeNodes.LibraryManager().on_register_event_handler(
             request_type=PublishWorkflowRequest,
             handler=_publish_workflow_request_handler,
@@ -77,6 +81,23 @@ class NukeLibraryAdvanced(AdvancedNodeLibrary):
         uninstall_host_api_bridge()
         # A reload may replace the manifest without restarting the process.
         library_version.reset()
+
+    def get_app_event_listeners(
+        self,
+    ) -> list[tuple[type[AppPayload], Callable[[AppPayload], None] | Callable[[AppPayload], Awaitable[None]]]]:
+        return [(WorkflowOpenedEvent, self._update_sidecar_warnings)]
+
+    def _update_sidecar_warnings(self, event: AppPayload) -> None:
+        if not isinstance(event, WorkflowOpenedEvent) or not self._library.has_node_type("NukeScriptNode"):
+            return
+        engine = GriptapeNodes.get_instance()
+        workflow = engine.open_workflows.find(event.open_workflow.workflow_id)
+        if workflow is None:
+            return
+        node_type = cast("type[NukeScriptNode]", self._library.get_node_class("NukeScriptNode"))
+        with engine.bind_workflow(workflow):
+            for node in workflow.objects.get_filtered_subset(type=node_type).values():
+                node.refresh_annotation_warning_after_open()
 
     def get_request_handlers(
         self,

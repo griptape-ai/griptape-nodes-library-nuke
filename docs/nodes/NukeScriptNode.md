@@ -14,7 +14,7 @@ The script decides what the node looks like. In Nuke you mark which Read nodes (
 ## What it needs
 
 - A Foundry Nuke installation and license. See [Setting up Nuke](../guides/nuke-setup.md).
-- A saved `.nk` script with a `.gt.json` file beside it, with Read nodes marked as inputs and Write nodes as outputs. The Annotator panel writes the `.gt.json` file when you mark nodes. A script with no `.gt.json` file still runs and reports "Render complete.", but the node has no inputs or outputs. See [The Griptape Annotator panel](../guides/annotator-panel.md).
+- A saved `.nk` script with a `.gt.json` file beside it, with Read nodes marked as inputs and Write nodes as outputs. The Annotator panel writes the `.gt.json` file when you mark nodes. The node warns if it has no annotated inputs or outputs. By default it fails before opening the script. Turn off `nuke.empty_sidecar_is_error` in Library Settings to allow the script to open for its side effects. See [The Griptape Annotator panel](../guides/annotator-panel.md).
 
 ## Example
 
@@ -40,7 +40,7 @@ Shown as **Succeeded**. The workflow continues from here when the run finishes w
 
 ### failure
 
-Shown as **Failed**. The workflow continues from here when Nuke exits with an error. See [How a Nuke Script run works](../guides/how-a-run-works.md).
+Shown as **Failed**. The workflow continues from here if the render fails, including when Nuke produces none of the declared outputs. See [How a Nuke Script run works](../guides/how-a-run-works.md).
 
 ### script_path
 
@@ -52,11 +52,11 @@ Shown as **Nuke Version**. Pick the Nuke installation to run, from the copies of
 
 ### frame_start
 
-Shown as **Frame Start**. The first frame to render. It is 1001 until you change it. Negative frames are used as entered.
+Shown as **Frame Start**. The first frame to render. Defaults to 1001 and accepts zero and negative frame numbers. Publishing a **Sequence** output fails if **Frame Start** is negative.
 
 ### frame_end
 
-Shown as **Frame End**. The last frame to render. It is 1001 until you change it. The range applies to every output.
+Shown as **Frame End**. The last frame to render. Defaults to 1001 and accepts zero and negative frame numbers. The range applies to every output.
 
 ### open_in_nuke
 
@@ -64,11 +64,11 @@ Shown as **Open in Nuke**. Starts Nuke in its normal window with the script open
 
 ### refresh_ui
 
-Shown as **Refresh UI**. Re-reads the installations and the `.gt.json` file. Click it after you annotate in Nuke or install a new Nuke version. The message is "UI refreshed." or, when there is no script to read, "Installation choices refreshed."
+Shown as **Refresh UI**. Re-reads the installations and the `.gt.json` file. Click it after you annotate in Nuke or install a new Nuke version. If the sidecar is invalid, the node keeps its existing ports and shows a repair message.
 
 ### nuke_executable
 
-Shown as **Nuke Executable (override)**, in the **Advanced** group, which starts collapsed. A full path to a Nuke program. **Open in Nuke** always uses it. Renders and baked copies use it only when the **Nuke Version** list says "(none configured)", because a Nuke Version is always selected once any Nuke is found. See [Choosing which Nuke runs](../guides/nuke-setup.md#choosing-which-nuke-runs).
+Shown as **Nuke Executable (override)**, in the **Advanced** group, which starts collapsed. An absolute path to a Nuke program. When set, **Open in Nuke**, renders, and **Save Baked Copy** launch it directly with global Nuke settings. Leave it blank to use the selected **Nuke Version**, or the `nuke.executable` Engine Setting when no installation is selected. See [Choosing which Nuke runs](../guides/nuke-setup.md#choosing-which-nuke-runs).
 
 ### baked_script_path
 
@@ -80,17 +80,16 @@ Shown as **Save Baked Copy**, in the **Advanced** group. Opens the script in the
 
 ### was_successful
 
-Shown in the **Status** group. True after a run that finishes without a Nuke error, false after a Nuke error.
+Shown in the **Status** group. True when the run completes, including when only some outputs render. A sequence counts as one output and must contain every requested frame. False when the render fails.
 
 ### result_details
 
-Shown in the **Status** group. "Render complete." after a successful run. After a Nuke error it holds the "FAILURE: Nuke exited with return code" message described in [How a Nuke Script run works](../guides/how-a-run-works.md).
+Shown in the **Status** group. Reports whether the render completed, which outputs were skipped, or why the run failed. A successful run with no declared outputs says "Script ran. No outputs were rendered." Expand **Logs** on the node for selected Nuke messages and a count of omitted lines, if any.
 
 ## Edge cases
 
-- A frame value of 0 is treated as unset and becomes 1001, so setting `frame_start` or `frame_end` to 0 uses frame 1001.
 - Decimal controls accept values from -10 to 10 only. Whole-number controls have no limit.
-- When a **Nuke Version** is selected, renders and baked copies ignore `nuke_executable`, but a render still needs the path to exist.
-- If you save the `.nk` after annotating it, the sidecar is stale. A run after reopening the workflow sets no inputs, renders no outputs, and still reports "Render complete." Click **Refresh UI** first. See [When the script changes](../guides/annotator-panel.md#when-the-script-changes).
+- If the override points to a missing executable, the action reports the path and stops.
+- If you save the `.nk` after annotating it, the node warns that the sidecar is stale. Rendering and baking can continue if the saved annotations match the current ports and controls. Review the annotations in Nuke, then click **Refresh UI**. See [When the script changes](../guides/annotator-panel.md#when-the-script-changes).
 - Knobs exposed on a node that is marked as an input or output do not appear as controls.
 - Outputs marked `ThreeDUrlArtifact` are skipped and stay empty.

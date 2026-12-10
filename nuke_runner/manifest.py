@@ -50,10 +50,10 @@ class JobManifest:
     inputs: dict[str, ManifestInput] = field(default_factory=dict)
     outputs: dict[str, ManifestOutput] = field(default_factory=dict)
     knob_overrides: list[KnobOverride] = field(default_factory=list)
-    env: dict[str, str] = field(default_factory=dict)
     frame_range: list[int] = field(default_factory=lambda: [1001, 1001])
     bake_output_path: str = ""
     schema: str = SCHEMA_VERSION
+    empty_sidecar_is_error: bool = True
 
     def __post_init__(self) -> None:
         self.script = self.script.replace("\\", "/")
@@ -74,8 +74,8 @@ class JobManifest:
                     for k, v in self.outputs.items()
                 },
                 "knob_overrides": [{"node": o.node, "knob": o.knob, "value": o.value} for o in self.knob_overrides],
-                "env": self.env,
                 "bake_output_path": self.bake_output_path,
+                "empty_sidecar_is_error": self.empty_sidecar_is_error,
             },
             indent=2,
         )
@@ -105,6 +105,6 @@ class JobManifest:
             knob_overrides=[
                 KnobOverride(node=o["node"], knob=o["knob"], value=o["value"]) for o in data.get("knob_overrides", [])
             ],
-            env=data.get("env", {}),
             bake_output_path=data.get("bake_output_path", ""),
+            empty_sidecar_is_error=data.get("empty_sidecar_is_error", True),
         )

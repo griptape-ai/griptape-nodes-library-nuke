@@ -86,6 +86,7 @@
         "nuke_path": [],
         "env": {},
         "annotator_nuke_version": 16,
+        "empty_sidecar_is_error": true,
         "installations": {}
       }
     }

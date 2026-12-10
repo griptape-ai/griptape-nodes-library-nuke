@@ -19,3 +19,4 @@ class JobResult:
     return_code: int
     outputs: dict[str, str] = field(default_factory=dict)
     log: list[str] = field(default_factory=list)
+    stdout: list[str] = field(default_factory=list)

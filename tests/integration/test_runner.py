@@ -5,7 +5,8 @@ import pathlib
 
 import pytest
 
-from execution.direct import DirectSubprocessProvider
+from execution.direct import DirectSubprocessProvider, sanitize_nuke_launch_env
+from execution.installations import resolve_headless_launch
 from nuke_runner.manifest import JobManifest, ManifestOutput
 
 NUKE_EXE = os.environ.get("NUKE_EXECUTABLE")
@@ -23,7 +24,10 @@ def test_runner_executes_constant_write_node_and_produces_output(tmp_path: pathl
         outputs={"result": ManifestOutput(path=out_path, node="ConstantOutput")},
         frame_range=[1, 1],
     )
-    provider = DirectSubprocessProvider(nuke_exe=NUKE_EXE, runner_script=os.path.abspath(RUNNER))
+    launch = resolve_headless_launch(NUKE_EXE, os.path.abspath(RUNNER), None)
+    env = sanitize_nuke_launch_env(os.environ, {})
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
+    provider = DirectSubprocessProvider(launch, env=env)
     handle = provider.submit(manifest)
     result = provider.result(handle)
 
