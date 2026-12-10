@@ -55,7 +55,6 @@ from execution.installations import (
     HeadlessLaunch,
     NukeInstallation,
     NukeInstallationConfigError,
-    detect_nuke_major,
     find_installation,
     list_configured_installations,
     merged_installations,
@@ -102,8 +101,6 @@ _logger = logging.getLogger("griptape_nodes.nuke")
 # Library settings, read with GetConfigValueRequest.
 # Extra plugin/gizmo directories put on NUKE_PATH for every Nuke launch.
 _NUKE_PATH_SETTING = "nuke.nuke_path"
-# Nuke major version that picks the Annotator panel build when no installation is selected.
-_ANNOTATOR_NUKE_VERSION_SETTING = "nuke.annotator_nuke_version"
 # Env vars passed to every Nuke launch; the selected installation's env_overrides win on conflict.
 _ENV_SETTING = "nuke.env"
 # Fallback Nuke binary when neither the nuke_executable parameter nor an installation is set.
@@ -523,12 +520,18 @@ class NukeScriptNode(SuccessFailureNode):
         nuke_major = 0
         if target.installation is not None and not target.detect_annotator_version:
             nuke_major = target.installation.annotator_nuke_version
-        if not nuke_major and (target.detect_annotator_version or target.installation is not None):
-            nuke_major = parse_nuke_version_output(
-                DirectSubprocessProvider.version_output(target.executable_path, env)
-            ) or detect_nuke_major(pathlib.Path(target.executable_path))
         if not nuke_major:
-            nuke_major = int(_get_config_value(_ANNOTATOR_NUKE_VERSION_SETTING) or 16)
+            nuke_major = parse_nuke_version_output(DirectSubprocessProvider.version_output(target.executable_path, env))
+        if not nuke_major:
+            return NodeMessageResult(
+                success=False,
+                details=(
+                    f"Could not read a Nuke version from `{target.executable_path} --version`. "
+                    "Open in Nuke needs it to choose the Griptape Annotator build. "
+                    "Check that the executable runs Nuke 10 to 30."
+                ),
+                altered_workflow_state=False,
+            )
 
         try:
             plugin_path = get_plugin_path(nuke_major)

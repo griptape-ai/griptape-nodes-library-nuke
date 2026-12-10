@@ -942,7 +942,7 @@ class TestRenderOutcomes:
         with (
             patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
             patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=script_copy.parent),
-            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value=""),
+            patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value="Nuke 16.0v4\n"),
             patch("execution.direct.subprocess.Popen") as launch,
         ):
             engine.handle_request.side_effect = answer_config_requests({})
@@ -1347,6 +1347,7 @@ def test_panel_license_is_passed_to_each_action_without_writing_it_to_manifests(
     with (
         patch.object(GriptapeNodes, "ConfigManager", side_effect=AssertionError("ConfigManager used")),
         patch.object(GriptapeNodes, "handle_request", side_effect=handle_request),
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value="Nuke 16.0v4\n"),
         patch("execution.direct.subprocess.Popen", side_effect=start_process) as launch,
     ):
         if action == "render":
@@ -1703,6 +1704,7 @@ def test_explicit_executable_override_bypasses_invalid_installations(tmp_path: P
         patch.object(GriptapeNodes, "handle_request", side_effect=answer_config_requests(config)),
         patch("nuke_nodes.nuke_script_node.get_plugin_path", return_value=tmp_path),
         patch("nuke_nodes.nuke_script_node._start_headless_job") as headless,
+        patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.version_output", return_value="Nuke 16.0v4\n"),
         patch("nuke_nodes.nuke_script_node.DirectSubprocessProvider.launch_gui") as gui,
     ):
         headless.return_value = JobResult("handle", JobStatus.SUCCEEDED, 0)
