@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from griptape_nodes.retained_mode.events.flow_events import GetTopLevelFlowResultSuccess
 from griptape_nodes.retained_mode.events.workflow_events import GetPublishOptionsRequest
 
 from publish_gizmo.nuke_discovery import GIZMO_INSTALL_CUSTOM, normalize_path_str
@@ -100,6 +102,25 @@ class TestDialogOpensOnTheRememberedPublish:
         update_mode = next(f for f in result.fields if f.name == "update_mode")
         assert update_mode.default_value == "Update current version (v3)"
         assert result.button_label == "Update"
+
+    def test_a_legacy_nuke_start_flow_publish_offers_to_update_its_version(self, monkeypatch) -> None:
+        """A workflow published before the Nuke Configuration node existed continues from its old version."""
+        monkeypatch.delenv("NUKE_PATH", raising=False)
+        legacy = {"gizmo_install_path": None, "custom_gizmo_path": None, "gizmo_path": "/opt/wf_v4.gizmo", "version": 4}
+        unwritten = dict.fromkeys(legacy)
+
+        start = SimpleNamespace(metadata={"node_type": "NukeStartFlow", "publish_config": legacy})
+        with patch("publish_gizmo.publish_config.GriptapeNodes") as griptape_nodes:
+            griptape_nodes.handle_request.return_value = GetTopLevelFlowResultSuccess(
+                flow_name="main", result_details=""
+            )
+            griptape_nodes.FlowManager.return_value.get_flow_by_name.return_value = SimpleNamespace(
+                nodes={"Start": start}
+            )
+            result = get_nuke_publish_options(_request(None, unwritten))
+
+        update_mode = next(f for f in result.fields if f.name == "update_mode")
+        assert update_mode.default_value == "Update current version (v4)"
 
     def test_no_remembered_configuration_means_a_first_publish(self, monkeypatch) -> None:
         monkeypatch.delenv("NUKE_PATH", raising=False)
