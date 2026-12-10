@@ -8,6 +8,7 @@ import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +16,7 @@ import pytest
 from griptape_nodes.common.sequences.models import MissingItemPolicy, Sequence, SequenceEntry
 from griptape_nodes.exe_types.core_types import Parameter, ParameterMessage
 from griptape_nodes.files.file import FileLoadError, FileWriteError
+from griptape_nodes.retained_mode.events.base_events import ResultPayload
 from griptape_nodes.retained_mode.events.os_events import (
     DeleteFileRequest,
     DeleteFileResultSuccess,
@@ -28,6 +30,7 @@ from griptape_nodes.retained_mode.events.os_events import (
     WriteFileResultSuccess,
 )
 from griptape_nodes.retained_mode.events.project_events import GetPathForMacroResultSuccess
+from griptape_nodes.retained_mode.events.secrets_events import GetSecretValueRequest, GetSecretValueResultSuccess
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
 from griptape_nodes.traits.options import Options
 
@@ -868,7 +871,7 @@ class TestRenderOutcomes:
 
         manifest = provider.return_value.submit.call_args.args[0]
         assert not manifest.empty_sidecar_is_error
-        assert manifest.env["OCIO"] == "/config.ocio"
+        assert provider.call_args.kwargs["env"]["OCIO"] == "/config.ocio"
         render_node._set_status_results.assert_called_once_with(
             was_successful=True, result_details="Script ran. No outputs were rendered."
         )
@@ -1304,6 +1307,144 @@ class TestRenderPreflight:
         assert any(isinstance(call.args[0], DeleteFileRequest) for call in engine.handle_request.call_args_list)
 
 
+@pytest.mark.parametrize("action", ["open", "render", "bake"])
+def test_panel_license_is_passed_to_each_action_without_writing_it_to_manifests(
+    action: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nuke_executable: Path
+) -> None:
+    monkeypatch.delenv("FOUNDRY_LICENSE", raising=False)
+    monkeypatch.delenv("foundry_LICENSE", raising=False)
+    script = tmp_path / "comp.nk"
+    script.touch()
+    baked = tmp_path / "baked.nk"
+    node = _make_node()
+    node.get_parameter_value.side_effect = {
+        "script_path": str(script),
+        "nuke_executable": str(nuke_executable),
+        "baked_script_path": str(baked),
+    }.get
+    secret = "test-panel-license"
+    config_response = answer_config_requests({"nuke.empty_sidecar_is_error": False})
+    secret_requests: list[GetSecretValueRequest] = []
+    manifests: list[str] = []
+
+    def handle_request(request: object) -> ResultPayload:
+        if isinstance(request, GetSecretValueRequest):
+            secret_requests.append(request)
+            return GetSecretValueResultSuccess(value=secret, result_details="Found secret")
+        return config_response(request)
+
+    def start_process(command: list[str], **_kwargs: object) -> MagicMock:
+        process = MagicMock(returncode=0)
+        if action == "open":
+            manifest_path = Path(command[-1]).with_name("overrides.json")
+        else:
+            manifest_path = Path(command[command.index("--manifest") + 1])
+            process.communicate.return_value = ("", "")
+        manifests.append(manifest_path.read_text(encoding="utf-8"))
+        return process
+
+    with (
+        patch.object(GriptapeNodes, "ConfigManager", side_effect=AssertionError("ConfigManager used")),
+        patch.object(GriptapeNodes, "handle_request", side_effect=handle_request),
+        patch("execution.direct.subprocess.Popen", side_effect=start_process) as launch,
+    ):
+        if action == "render":
+            node.process()
+            node._set_status_results.assert_called_once_with(
+                was_successful=True, result_details="Script ran. No outputs were rendered."
+            )
+        else:
+            button = node._open_in_nuke if action == "open" else node._save_baked_copy
+            result = button(MagicMock(), MagicMock())
+            assert result.success, result.details
+
+    assert secret_requests == [GetSecretValueRequest(key="FOUNDRY_LICENSE", should_error_on_not_found=False)]
+    assert launch.call_args.kwargs["env"]["foundry_LICENSE"] == secret
+    assert len(manifests) == 1
+    assert secret not in manifests[0]
+
+
+@pytest.mark.parametrize(
+    ("installation_license", "global_license", "process_license", "panel_license", "expected"),
+    [
+        pytest.param("studio", "global", "process", "panel", "studio", id="installation"),
+        pytest.param(None, "global", "process", "panel", "global", id="global"),
+        pytest.param(None, None, "process", "panel", "process", id="process"),
+        pytest.param(None, None, None, "panel", "panel", id="panel"),
+        pytest.param(None, None, None, None, None, id="optional"),
+    ],
+)
+def test_foundry_license_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    installation_license: str | None,
+    global_license: str | None,
+    process_license: str | None,
+    panel_license: str | None,
+    expected: str | None,
+) -> None:
+    monkeypatch.delenv("FOUNDRY_LICENSE", raising=False)
+    monkeypatch.delenv("foundry_LICENSE", raising=False)
+    if process_license is not None:
+        monkeypatch.setenv("foundry_LICENSE", process_license)
+    installation_env = {"foundry_LICENSE": installation_license} if installation_license else {}
+    global_env = {"foundry_LICENSE": global_license} if global_license else {}
+    installation = NukeInstallation("Studio", "", env_overrides=installation_env)
+    config_response = answer_config_requests({"nuke.env": global_env})
+    lookup_secret = MagicMock(return_value=GetSecretValueResultSuccess(value=panel_license, result_details=""))
+
+    def handle_request(request: object) -> ResultPayload:
+        return lookup_secret(request) if isinstance(request, GetSecretValueRequest) else config_response(request)
+
+    with patch.object(GriptapeNodes, "handle_request", side_effect=handle_request):
+        env = _make_node()._build_env(installation)
+
+    assert env.get("foundry_LICENSE") == expected
+    assert lookup_secret.call_count == int(not (installation_license or global_license or process_license))
+
+
+@pytest.mark.parametrize(
+    ("installation_env", "global_env", "process_env", "expected"),
+    [
+        ({"FOUNDRY_LICENSE": "studio"}, {"foundry_license": "global"}, {"FOUNDRY_LICENSE": "process"}, "studio"),
+        ({}, {"FOUNDRY_LICENSE": "global"}, {"FOUNDRY_LICENSE": "process"}, "global"),
+        ({}, {}, {"FOUNDRY_LICENSE": "process"}, "process"),
+        ({}, {}, {}, "panel"),
+    ],
+    ids=["installation", "global", "process", "panel"],
+)
+def test_windows_merges_licence_key_case_before_applying_precedence(
+    installation_env: dict[str, str], global_env: dict[str, str], process_env: dict[str, str], expected: str
+) -> None:
+    installation = NukeInstallation("Studio", "", env_overrides=installation_env)
+    config = answer_config_requests({"nuke.env": global_env})
+
+    def handle_request(request: object) -> ResultPayload:
+        if isinstance(request, GetSecretValueRequest):
+            return GetSecretValueResultSuccess(value="panel", result_details="")
+        return config(request)
+
+    with (
+        patch("nuke_nodes.nuke_script_node.os", SimpleNamespace(name="nt", environ=process_env)),
+        patch.object(GriptapeNodes, "handle_request", side_effect=handle_request),
+    ):
+        env = _make_node()._build_env(installation)
+
+    assert env == {"foundry_LICENSE": expected}
+
+
+def test_posix_preserves_the_case_of_configured_environment_keys() -> None:
+    config = answer_config_requests({"nuke.env": {"FOUNDRY_LICENSE": "global"}})
+    process_env = {"foundry_LICENSE": "process"}
+
+    with (
+        patch("nuke_nodes.nuke_script_node.os", SimpleNamespace(name="posix", environ=process_env)),
+        patch.object(GriptapeNodes, "handle_request", side_effect=config),
+    ):
+        env = _make_node()._build_env(None)
+
+    assert env == {"foundry_LICENSE": "process", "FOUNDRY_LICENSE": "global"}
+
+
 @dataclass(frozen=True, kw_only=True)
 class HeadlessLaunchCase:
     expected_prefix: tuple[str, ...]
@@ -1381,7 +1522,9 @@ class HeadlessLaunchCase:
         ),
     ],
 )
-def test_headless_launch_uses_the_winning_configuration(action: str, case: HeadlessLaunchCase, tmp_path: Path) -> None:
+def test_headless_launch_uses_the_winning_configuration(
+    action: str, case: HeadlessLaunchCase, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Given an override, selected installation, or global fallback.
     script = tmp_path / "comp.nk"
     baked = tmp_path / "baked.nk"
@@ -1392,6 +1535,13 @@ def test_headless_launch_uses_the_winning_configuration(action: str, case: Headl
         path.touch()
     if not case.launch_args:
         selected.touch()
+    plugin_path = str(tmp_path / "plugins")
+    monkeypatch.setenv("foundry_LICENSE", "test-license")
+    monkeypatch.setenv("NUKE_PATH", str(tmp_path / "inherited"))
+    monkeypatch.setenv("PYTHONPATH", "engine-python-path")
+    monkeypatch.setenv("PYTHONHOME", "engine-python-home")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+    monkeypatch.delenv("NUKE_TEST_STUDIO_ONLY", raising=False)
     node = _make_node()
     node.get_parameter_value.side_effect = {
         "script_path": str(script),
@@ -1402,7 +1552,8 @@ def test_headless_launch_uses_the_winning_configuration(action: str, case: Headl
     config = {
         "nuke.empty_sidecar_is_error": False,
         "nuke.executable": str(fallback),
-        "nuke.env": {"NUKE_TEST_PROFILE": "global"},
+        "nuke.env": {"NUKE_TEST_PROFILE": "global", "PYTHONHOME": "studio-python-home"},
+        "nuke.nuke_path": [plugin_path],
         "nuke.installations": {
             "Studio Nuke": {
                 "executable_path": "" if case.launch_args else str(selected),
@@ -1449,6 +1600,11 @@ def test_headless_launch_uses_the_winning_configuration(action: str, case: Headl
     env = launch.call_args.kwargs["env"]
     assert env["NUKE_TEST_PROFILE"] == case.expected_profile
     assert env.get("NUKE_TEST_STUDIO_ONLY") == ("enabled" if case.expected_profile == "studio" else None)
+    assert env["foundry_LICENSE"] == "test-license"
+    assert env["NUKE_PATH"] == plugin_path
+    assert env["QT_QPA_PLATFORM"] == "offscreen"
+    assert "PYTHONPATH" not in env
+    assert env["PYTHONHOME"] == "studio-python-home"
 
 
 @pytest.mark.parametrize("action", ["validate", "render", "open", "bake"])

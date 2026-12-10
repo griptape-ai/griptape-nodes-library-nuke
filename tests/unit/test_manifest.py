@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from nuke_runner.manifest import SCHEMA_VERSION, JobManifest, ManifestInput, ManifestOutput
@@ -26,7 +28,7 @@ PRD_CANONICAL_JSON = """{
 }"""
 
 
-def test_manifest_round_trips_prd_canonical_json() -> None:
+def test_manifest_round_trips_prd_fields_and_drops_legacy_environment() -> None:
     manifest = JobManifest.from_json(PRD_CANONICAL_JSON)
 
     assert manifest.schema == SCHEMA_VERSION
@@ -47,17 +49,14 @@ def test_manifest_round_trips_prd_canonical_json() -> None:
     assert manifest.knob_overrides[0].knob == "gain"
     assert manifest.knob_overrides[0].value == pytest.approx(1.4)
 
-    assert manifest.env["foundry_LICENSE"] == "4101@license.studio.com"
-    assert manifest.env["OCIO"] == "/path/to/config.ocio"
-    assert manifest.env["NEAT_VIDEO_LICENSE"] == "4200@license.studio.com"
+    encoded = manifest.to_json()
+    assert "env" not in json.loads(encoded)
 
-    # Verify round-trip: serialise and deserialise again
-    roundtripped = JobManifest.from_json(manifest.to_json())
+    roundtripped = JobManifest.from_json(encoded)
     assert roundtripped.script == manifest.script
     assert roundtripped.inputs["source_image"].path == manifest.inputs["source_image"].path
     assert roundtripped.outputs["graded_image"].path == manifest.outputs["graded_image"].path
     assert roundtripped.knob_overrides[0].value == pytest.approx(manifest.knob_overrides[0].value)
-    assert roundtripped.env == manifest.env
 
 
 def test_empty_sidecar_policy_defaults_to_strict_for_older_manifests() -> None:
