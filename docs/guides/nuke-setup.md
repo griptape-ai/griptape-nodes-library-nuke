@@ -16,7 +16,7 @@ Publishing a workflow as a gizmo does not start Nuke, so it needs neither. See [
 
 ## Finding Nuke
 
-The **Nuke Version** list on a Nuke Script node holds the installations from Engine Settings first, then the ones the library finds. It looks when you add the node and when you click **Refresh UI** on it, so click that after installing a new version. An installation the library finds uses the Nuke major version in the executable path to pick its Annotator build.
+The **Nuke Version** list on a Nuke Script node holds the installations from Engine Settings first, then the ones the library finds. It looks when you add the node and when you click **Refresh UI** on it, so click that after installing a new version.
 
 | System | Where it looks |
 |--------|----------------|
@@ -38,8 +38,7 @@ Each entry describes one Nuke installation. This example uses a list:
     "installations": [
       {
         "display_name": "Nuke 16.0v7",
-        "executable_path": "/opt/nuke/16.0v7/Nuke16.0",
-        "annotator_nuke_version": 16
+        "executable_path": "/opt/nuke/16.0v7/Nuke16.0"
       }
     ]
   }
@@ -50,7 +49,6 @@ Each entry describes one Nuke installation. This example uses a list:
 |-------|----------|---------|
 | `display_name` | Yes | The name shown in **Nuke Version**. |
 | `executable_path` | For direct launches | Absolute path to the Nuke program, written as a JSON string. See [Choosing which Nuke runs](#choosing-which-nuke-runs). |
-| `annotator_nuke_version` | No | The Nuke major version. It picks which Annotator build **Open in Nuke** loads. A version with no Annotator build of its own uses the nearest lower one. Default 16. |
 | `env_overrides` | No | Extra environment variables, as name and value pairs, for Nuke runs with this installation. |
 | `launch_mode` | No | `direct` starts Nuke itself and is the default. `rez` starts it through `rez-env` (the command of the rez package manager), with the packages listed in `launch_args`, or `nuke` if none. `custom` starts the command in `launch_args`, or `executable_path` if `launch_args` is empty. These modes apply when renders and baked copies use a selected installation. **Open in Nuke** launches the chosen executable directly. |
 | `launch_args` | No | One JSON string containing the Rez packages or the custom launch command. |
@@ -122,4 +120,4 @@ If a workflow or Engine Setting uses a relative executable path for a direct lau
 2. The selected **Nuke Version**. Renders and baked copies use the installation's launch mode. **Open in Nuke** launches its executable directly when configured. A configured path that cannot be used is reported as an error.
 3. The `nuke.executable` Engine Setting, when no installation is selected. **Open in Nuke** also uses this executable when the selected Rez or explicit custom entry omits its executable path. In that case the selected installation's `env_overrides` take precedence over `nuke.env`. Renders and baked copies still use the wrapper.
 
-For an override, a wrapper's GUI fallback, the `nuke.executable` Engine Setting, an installation the library finds, or a configured installation that sets `annotator_nuke_version` to `0`, **Open in Nuke** runs the executable with `--version` and reads the major version from the `Nuke 17.0v1 ...` line it prints. It accepts major versions from 10 to 30. If the executable fails, times out after 10 seconds, or prints no such line, **Open in Nuke** reports an error and does not start Nuke.
+To choose the Annotator build, **Open in Nuke** runs the executable it opens with `--version` and reads the major version from the `Nuke 17.0v1 ...` line it prints. It accepts major versions from 10 to 30. If the executable fails, times out after 10 seconds, or prints no such line, **Open in Nuke** reports an error and does not start Nuke.

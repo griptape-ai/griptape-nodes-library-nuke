@@ -134,7 +134,6 @@ def _normalise_license_key(env: Mapping[str, str]) -> dict[str, str]:
 class _NukeLaunchTarget(NamedTuple):
     executable_path: str
     installation: NukeInstallation | None = None
-    detect_annotator_version: bool = False
 
     def prepare_headless(self, runner_script: str) -> HeadlessLaunch:
         launch = resolve_headless_launch(self.executable_path, runner_script, self.installation)
@@ -517,11 +516,7 @@ class NukeScriptNode(SuccessFailureNode):
 
         nuke_path_dirs: list[str] = list(_get_config_value(_NUKE_PATH_SETTING) or [])
         env = self._build_env(target.installation)
-        nuke_major = 0
-        if target.installation is not None and not target.detect_annotator_version:
-            nuke_major = target.installation.annotator_nuke_version
-        if not nuke_major:
-            nuke_major = parse_nuke_version_output(DirectSubprocessProvider.version_output(target.executable_path, env))
+        nuke_major = parse_nuke_version_output(DirectSubprocessProvider.version_output(target.executable_path, env))
         if not nuke_major:
             return NodeMessageResult(
                 success=False,
@@ -991,15 +986,13 @@ class NukeScriptNode(SuccessFailureNode):
         target = self._resolve_launch_target()
         installation = target.installation
         if installation is not None and not target.executable_path and installation.uses_headless_wrapper:
-            return target._replace(
-                executable_path=_get_config_value(_EXECUTABLE_SETTING) or "", detect_annotator_version=True
-            )
+            return target._replace(executable_path=_get_config_value(_EXECUTABLE_SETTING) or "")
         return target
 
     def _resolve_launch_target(self) -> _NukeLaunchTarget:
         override = self.get_parameter_value("nuke_executable")
         if override:
-            return _NukeLaunchTarget(str(override), detect_annotator_version=True)
+            return _NukeLaunchTarget(str(override))
 
         selected = str(self.get_parameter_value("nuke_installation") or "")
         if selected and selected != "(none configured)":

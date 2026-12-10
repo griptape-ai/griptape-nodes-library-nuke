@@ -64,7 +64,6 @@ class NukeInstallation:
     launch_args: str = ""
     env_overrides: dict[str, str] = dataclasses.field(default_factory=dict)
     notes: str = ""
-    annotator_nuke_version: int = 16
 
     @property
     def uses_headless_wrapper(self) -> bool:
@@ -82,7 +81,6 @@ class NukeInstallation:
             launch_args=_read_installation_string(d, display_name, "launch_args"),
             env_overrides=dict(d.get("env_overrides", {})),
             notes=d.get("notes", ""),
-            annotator_nuke_version=int(d.get("annotator_nuke_version", 16)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -93,7 +91,6 @@ class NukeInstallation:
             "launch_args": self.launch_args,
             "env_overrides": self.env_overrides,
             "notes": self.notes,
-            "annotator_nuke_version": self.annotator_nuke_version,
         }
 
 
@@ -205,8 +202,7 @@ def auto_discover_installations() -> list[NukeInstallation]:
     installations: list[NukeInstallation] = []
     for exe_path in discover_nuke_executables():
         stem = Path(exe_path).stem or exe_path
-        # 0 makes Open in Nuke ask the executable for its version.
-        installations.append(NukeInstallation(display_name=stem, executable_path=exe_path, annotator_nuke_version=0))
+        installations.append(NukeInstallation(display_name=stem, executable_path=exe_path))
     return installations
 
 

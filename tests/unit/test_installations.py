@@ -311,18 +311,6 @@ def test_auto_discover_installations_wraps_discovery():
     assert result[0].launch_mode == LaunchMode.DIRECT
 
 
-def test_auto_discover_leaves_the_annotator_version_to_the_executable() -> None:
-    with patch("publish_gizmo.nuke_discovery.discover_nuke_executables", return_value=["/opt/Nuke16.0v3/nuke16"]):
-        result = auto_discover_installations()
-
-    assert result[0].annotator_nuke_version == 0
-
-
-def test_nuke_installation_roundtrip_includes_annotator_version():
-    inst = _inst(annotator_nuke_version=15)
-    assert NukeInstallation.from_dict(inst.to_dict()).annotator_nuke_version == 15
-
-
 @pytest.mark.parametrize(
     ("output", "major"),
     [

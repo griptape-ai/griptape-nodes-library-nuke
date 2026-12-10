@@ -103,8 +103,7 @@ For installs in non-standard locations, edit `nuke.installations` in the engine'
     "installations": [
       {
         "display_name": "Nuke 16.0v7",
-        "executable_path": "/opt/nuke/16.0v7/Nuke16.0",
-        "annotator_nuke_version": 16
+        "executable_path": "/opt/nuke/16.0v7/Nuke16.0"
       }
     ]
   }
@@ -115,7 +114,6 @@ For installs in non-standard locations, edit `nuke.installations` in the engine'
 |--------------------------|----------|------------------------------------------------------------------------------------|
 | `display_name`           | yes      | Label shown in the **Nuke Version** dropdown                                       |
 | `executable_path`        | for direct launches | Absolute path to the Nuke binary. See [Choosing which Nuke runs](docs/guides/nuke-setup.md#choosing-which-nuke-runs). |
-| `annotator_nuke_version` | no       | Nuke major version; controls which Annotator panel build is loaded (default: `16`) |
 | `env_overrides`          | no       | Extra environment variables merged into the Nuke subprocess                        |
 | `notes`                  | no       | Free-text notes; not used at runtime                                               |
 

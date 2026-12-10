@@ -23,23 +23,23 @@ def version_output() -> Iterator[MagicMock]:
 
 
 @pytest.mark.parametrize(
-    ("launch_mode", "override_path", "expected_major"),
+    ("launch_mode", "override_path"),
     [
-        pytest.param("direct", "Nuke16/Nuke17.0.exe", 15, id="override-beats-direct"),
-        pytest.param("rez", "Nuke16/Nuke17.0.exe", 15, id="override-beats-rez"),
-        pytest.param("custom", "Nuke16/Nuke17.0.exe", 15, id="override-beats-custom"),
-        pytest.param("direct", None, 14, id="selected-direct"),
-        pytest.param("rez", None, 14, id="selected-rez-opens-directly"),
-        pytest.param("custom", None, 14, id="selected-custom-opens-directly"),
-        pytest.param(None, None, 15, id="global-fallback"),
+        pytest.param("direct", "Nuke16/Nuke17.0.exe", id="override-beats-direct"),
+        pytest.param("rez", "Nuke16/Nuke17.0.exe", id="override-beats-rez"),
+        pytest.param("custom", "Nuke16/Nuke17.0.exe", id="override-beats-custom"),
+        pytest.param("direct", None, id="selected-direct"),
+        pytest.param("rez", None, id="selected-rez-opens-directly"),
+        pytest.param("custom", None, id="selected-custom-opens-directly"),
+        pytest.param(None, None, id="global-fallback"),
     ],
 )
 def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    version_output: MagicMock,
     launch_mode: str | None,
     override_path: str | None,
-    expected_major: int,
 ) -> None:
     script = tmp_path / "comp.nk"
     installation_exe = tmp_path / "Nuke16.0.exe"
@@ -71,7 +71,6 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
         "nuke.installations": {
             "Studio Nuke": {
                 "executable_path": str(installation_exe),
-                "annotator_nuke_version": 14,
                 "launch_mode": launch_mode,
                 "launch_args": "nuke-16" if launch_mode == "rez" else "studio-launch --nuke",
                 "env_overrides": {"NUKE_TEST_PROFILE": "studio", "NUKE_TEST_STUDIO_ONLY": "enabled"},
@@ -96,7 +95,8 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
     expected_exe = override or (installation_exe if launch_mode else global_exe)
     assert argv[:2] == [str(expected_exe), "-p"]
     assert len(argv) == 3
-    get_plugin.assert_called_once_with(expected_major)
+    assert version_output.call_args.args[0] == str(expected_exe)
+    get_plugin.assert_called_once_with(15)
     env = launch.call_args.kwargs["env"]
     using_installation = launch_mode is not None and override is None
     assert env["NUKE_TEST_PROFILE"] == ("studio" if using_installation else "global")
@@ -109,26 +109,17 @@ def test_open_in_nuke_uses_the_winning_executable_and_annotator_settings(
 
 
 @pytest.mark.parametrize(
-    ("installation", "probe_output", "expected_major", "probed"),
+    ("installation", "probe_output", "expected_major"),
     [
-        pytest.param(None, "Nuke 14.1v8 64 bit x86_64\n", 14, True, id="override-reported-version-beats-path"),
-        pytest.param(None, "", None, True, id="override-unrecognised-output-is-an-error"),
-        pytest.param(
-            {"annotator_nuke_version": 0},
-            "Nuke 17.0v1 64 bit x86_64\n",
-            17,
-            True,
-            id="unknown-installation-version-uses-reported",
-        ),
-        pytest.param(
-            {"annotator_nuke_version": 0}, "", None, True, id="unknown-installation-version-unreported-is-an-error"
-        ),
+        pytest.param(None, "Nuke 14.1v8 64 bit x86_64\n", 14, id="override-reported-version-beats-path"),
+        pytest.param(None, "", None, id="override-unrecognised-output-is-an-error"),
+        pytest.param({"launch_mode": "direct"}, "Nuke 17.0v1 64 bit x86_64\n", 17, id="installation-uses-reported"),
+        pytest.param({"launch_mode": "direct"}, "", None, id="installation-unrecognised-output-is-an-error"),
         pytest.param(
             {"annotator_nuke_version": 14},
             "Nuke 17.0v1 64 bit x86_64\n",
-            14,
-            False,
-            id="installation-version-is-not-probed",
+            17,
+            id="installation-annotator-version-key-is-ignored",
         ),
     ],
 )
@@ -138,7 +129,6 @@ def test_open_in_nuke_uses_the_version_the_executable_reports(
     installation: dict[str, object] | None,
     probe_output: str,
     expected_major: int | None,
-    probed: bool,
 ) -> None:
     script = tmp_path / "comp.nk"
     executable = tmp_path / "Nuke16.0" / "Nuke16.0.exe"
@@ -163,11 +153,8 @@ def test_open_in_nuke_uses_the_version_the_executable_reports(
 
         result = node._open_in_nuke(MagicMock(), MagicMock())
 
-    if probed:
-        version_output.assert_called_once()
-        assert version_output.call_args.args[0] == str(executable)
-    else:
-        version_output.assert_not_called()
+    version_output.assert_called_once()
+    assert version_output.call_args.args[0] == str(executable)
     if expected_major is None:
         assert not result.success
         assert f"`{executable} --version`" in result.details
@@ -225,7 +212,6 @@ def test_open_in_nuke_keeps_wrapper_environment_and_uses_the_fallback_executable
             "Studio": {
                 "launch_mode": mode,
                 "launch_args": arguments,
-                "annotator_nuke_version": 16,
                 "env_overrides": {"NUKE_TEST_PROFILE": "studio", "NUKE_TEST_STUDIO_ONLY": "enabled"},
             }
         },
@@ -263,7 +249,7 @@ def test_open_in_nuke_reports_an_error_when_the_fallback_executable_reports_no_v
     node.get_parameter_value.side_effect = {"script_path": str(script), "nuke_installation": selected}.get
     config = {
         "nuke.executable": str(fallback),
-        "nuke.installations": {"Studio": {"launch_mode": "rez", "annotator_nuke_version": 16}},
+        "nuke.installations": {"Studio": {"launch_mode": "rez"}},
     }
     with (
         patch("nuke_nodes.nuke_script_node.GriptapeNodes") as engine,
