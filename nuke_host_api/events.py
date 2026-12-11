@@ -50,7 +50,9 @@ class NukeConnectResultFailure(WorkflowNotAlteredMixin, ResultPayloadFailure):
     host_client_name: str = ""
     host_connected_at: float = 0.0
     running: bool = False
+    # The holder's one loaded workflow; empty when it loaded none or several.
     workflow_id: str = ""
+    running_workflow_ids: list[str] = field(default_factory=list)
 
 
 @dataclass

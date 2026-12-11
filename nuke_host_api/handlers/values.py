@@ -12,10 +12,8 @@ from nuke_host_api.events import (
     NukeSetParameterValuesResultFailure,
     NukeSetParameterValuesResultSuccess,
 )
-from nuke_host_api.loaded_workflow import AmbiguousWorkflowError
+from nuke_host_api.loaded_workflow import AMBIGUOUS_REASON, AmbiguousWorkflowError
 from nuke_host_api.protocol import PARAMETER_SECTIONS
-
-_AMBIGUOUS_BECAUSE = "more than one workflow is loaded; name one with workflow_id."
 
 
 @verb(NukeGetParameterValuesRequest)
@@ -39,7 +37,7 @@ async def handle_get_parameter_values(
         loaded = loaded_workflow.resolve(request.workflow_id)
     except AmbiguousWorkflowError:
         return failure(
-            NukeGetParameterValuesResultFailure, attempted=attempted, because=_AMBIGUOUS_BECAUSE, error=ValueError
+            NukeGetParameterValuesResultFailure, attempted=attempted, because=AMBIGUOUS_REASON, error=ValueError
         )
     if loaded is None:
         return failure(
@@ -73,7 +71,7 @@ async def handle_set_parameter_values(
         loaded = loaded_workflow.resolve(request.workflow_id)
     except AmbiguousWorkflowError:
         return failure(
-            NukeSetParameterValuesResultFailure, attempted=attempted, because=_AMBIGUOUS_BECAUSE, error=ValueError
+            NukeSetParameterValuesResultFailure, attempted=attempted, because=AMBIGUOUS_REASON, error=ValueError
         )
 
     if parameter_values.carries_no_values(request.inputs):

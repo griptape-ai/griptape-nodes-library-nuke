@@ -23,7 +23,9 @@ sends, receives, and must handle.
 
 ## Bound surface
 
-Defined in `nuke_host_api/protocol.py`. The surface has no recorded compatibility snapshot.
+Defined in `nuke_host_api/protocol.py`. Version 1's surface is recorded in
+`tests/unit/fixtures/host_api_contract_v1.json`, and a test fails if it stops being a subset of the
+current surface.
 
 | Category | Members |
 |---|---|
@@ -73,14 +75,12 @@ A parameter's live value exists on a loaded node, so no read verb can select one
 `workflow_id`: for an unloaded workflow there is nothing to read. Loading is the only way to
 make one readable.
 
-**Loading is additive.** `NukeLoadWorkflowRequest` adds the workflow it names to the host's
-loaded set rather than replacing what is already loaded — a host can load and act on more than
-one workflow at a time. Loading a name already in that set reloads it (closing the host's own
-copy and reopening it from its file, which resets values and picks up changes on disk); loading
-any other name leaves every other loaded workflow untouched. When exactly one workflow is
-loaded, every verb above may omit `workflow_id` and it means that one; once more than one is
-loaded, a verb that omits it is refused as ambiguous. The notifications below likewise carry a
-`workflow_id` field naming which loaded workflow they are about.
+**How many workflows a host has loaded depends on the version it negotiated.** Under version 1 a
+load replaces what the host loaded, so it holds at most one, and a verb that omits `workflow_id`
+acts on it. Under version 2 (`MULTI_WORKFLOW_PROTOCOL_VERSION`) a load adds to what the host
+loaded, replacing only an earlier load of the same name, so it can hold several. A verb that omits
+`workflow_id` still means the one loaded workflow when there is one; with several it is refused,
+because there is no one to mean. See [Version compatibility](#version-compatibility).
 
 ## Connecting
 
@@ -430,8 +430,9 @@ refusal names no host; a version refusal reports the support window:
 | `supported_protocol_versions` | `list[int]` | Full support window |
 | `host_client_name` | `str` | The claim holder on a claim refusal, otherwise empty |
 | `host_connected_at` | `float` | Epoch seconds the holder connected, otherwise `0.0` |
-| `running` | `bool` | On a claim refusal, whether anything is executing, as `NukeGetExecutionStateRequest` reports it. Otherwise `false` |
-| `workflow_id` | `str` | On a claim refusal, the loaded workflow. Empty when none is loaded, and on other refusals |
+| `running` | `bool` | On a claim refusal, whether any workflow the holder loaded is executing or about to. Otherwise `false` |
+| `workflow_id` | `str` | On a claim refusal, the holder's loaded workflow. Empty when it loaded none or several, and on other refusals |
+| `running_workflow_ids` | `list[str]` | On a claim refusal, every workflow the holder loaded that is executing or about to. The only field that can name more than one |
 
 ```json
 {
@@ -751,13 +752,17 @@ the declared parameters and their current values, for both sides, in one reply. 
 before `NukeExecuteWorkflowRequest`, `NukeGetParameterValuesRequest`, or
 `NukeGetExecutionStateRequest` can answer for the workflow a host means.
 
-**Adds to the host's loaded set.** Loading a workflow this host has not already loaded opens it
-alongside whatever else the host already loaded; nothing else is closed. Loading one the host
-already loaded reopens it from its file, so loading it again resets its values and picks up
-changes on disk — that one, and only that one, is closed first; if the engine refuses to close
-it, the load still succeeds and `result_details` says so. A workflow an editor user already has
-open is taken as it is, unsaved edits included, and never closed. A failed load leaves whatever
-was loaded before unchanged, including the one being reloaded if it was a reload (see below).
+**Replaces a workflow the host loaded.** Under version 1 it replaces whatever the host loaded.
+Under version 2 it replaces only an earlier load of the same name, and every other workflow the
+host loaded stays loaded. A load is refused while a workflow it would replace is executing.
+
+Loading opens the requested workflow from its file, so loading the one this host opened again
+resets its values and picks up changes on disk. A workflow an editor user already has open is
+taken as it is, unsaved edits included, and never closed. Any other workflow this load replaces
+that this host opened is closed once the new one is open; if the engine refuses, the load still
+succeeds and `result_details` says so. Other open workflows stay open. Confirm with the artist
+before sending it. A failed load leaves what was loaded before loaded, unless it was a reload
+(see below).
 
 The `inputs` and `outputs` a load reports are read from the graph as it stands, so an editor
 user's unsaved Start Flow and End Flow edits count. `NukeDescribeWorkflowRequest` reads the
@@ -1351,7 +1356,7 @@ collapse into four notifications; `NukeHostDisconnectEvent` is library-generated
 | `node_name` | `str` | |
 | `state` | `str` | `unresolved`, `running`, `resolved`, `failed` |
 | `detail` | `str` | Error text when failed, otherwise empty |
-| `workflow_id` | `str` | Which loaded workflow this is about. Empty when the host has only ever loaded one |
+| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty only when work bound to no workflow arrives while several are loaded |
 
 ```json
 {
@@ -1369,7 +1374,7 @@ collapse into four notifications; `NukeHostDisconnectEvent` is library-generated
 | `node_name` | `str` | |
 | `parameter_name` | `str` | |
 | `value` | `dict` | Normalized value descriptor. Never a raw engine artifact. A value with no host form is not notified; `NukeGetParameterValuesRequest` reports it in `unavailable` |
-| `workflow_id` | `str` | Which loaded workflow this is about. Empty when the host has only ever loaded one |
+| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty only when work bound to no workflow arrives while several are loaded |
 
 ```json
 {
@@ -1394,7 +1399,7 @@ editor cancels it (see below).
 | `state` | `str` | `succeeded`, `failed`, or `cancelled`. A successful execute reply is what reports a run as begun |
 | `terminal_node` | `str` | Node control flow ended on. Diagnostic, often not a declared output node. Empty when the flow never resolved |
 | `detail` | `str` | Human-readable reason. For `failed`, the engine's error, or which node the run stopped at before reaching a declared output node |
-| `workflow_id` | `str` | Which loaded workflow this run belongs to. Empty when the host has only ever loaded one |
+| `workflow_id` | `str` | The loaded workflow the run belongs to, as for `NukeNodeStateEvent` |
 
 ```json
 {
@@ -1435,7 +1440,7 @@ Node lists for progress tracking.
 | Field | Type | Notes |
 |---|---|---|
 | `involved_nodes` | `list[str]` | Nodes declared by an executing flow |
-| `workflow_id` | `str` | Which loaded workflow this is about. Empty when the host has only ever loaded one |
+| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty only when work bound to no workflow arrives while several are loaded |
 
 ```json
 {
@@ -1613,15 +1618,22 @@ Read from the engine's `websocket_direct` implementation, as noted under
 
 ## Version compatibility
 
-`PROTOCOL_VERSION` is a single integer, not semver. The bump rules below take effect once a
-plugin ships and the contract snapshot is recorded. Until then, version 1 may still change.
+`PROTOCOL_VERSION` is a single integer, not semver. Version 1 is frozen: its surface is the
+recorded contract snapshot, and its behavior is pinned by the version 1 handler tests. A host
+that offers no versions is handled as version 1.
 
-**Version 2** adds multi-workflow support: `NukeLoadWorkflowRequest` is additive instead of
-replacing what is loaded, and `workflow_id` on the execution and parameter-value verbs selects
-among several loaded workflows instead of only guarding against the one. Send
-`client_protocol_versions` at connect to see which versions the engine supports
-(`supported_protocol_versions` on the reply); a host that never sends `workflow_id` and never
-loads more than one workflow sees no behavior change under either version.
+The version a host negotiates is recorded on its claim. Requests carry no sender, so every
+request is handled under the claim holder's version, including requests from a host that was
+displaced and kept its socket.
+
+| Version | What a load does | A verb with no `workflow_id`, several loaded |
+|---|---|---|
+| 1 | Replaces whatever the host loaded | Cannot happen: a version 1 host holds at most one |
+| 2 | Replaces only an earlier load of the same name | Refused as ambiguous |
+
+Version 2 also adds fields any version may read: `workflow_id` on the execution and
+parameter-value requests and on every notification, and `running_workflow_ids` on a claim refusal.
+Under version 1 they name the one loaded workflow.
 
 | Change | Version bump | Effect on a host |
 |---|---|---|

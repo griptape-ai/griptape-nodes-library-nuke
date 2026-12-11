@@ -37,17 +37,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger("griptape_nodes")
 
 
+def _emitting() -> loaded_workflow.LoadedWorkflow | None:
+    """Read from the emitting call stack's binding, because a callback cannot await a request."""
+    return loaded_workflow.emitted_by(getattr(bound_workflow.get(), "workflow_id", None))
+
+
 def _emitting_open_id() -> str:
-    """The open_id of the workflow bound on this call stack, read synchronously -- bridge callbacks
-    run on the emitting thread, in the same bound-workflow context as the node that triggered them,
-    and cannot await an engine request to re-derive it later.
-    """
-    return getattr(bound_workflow.get(), "workflow_id", None) or ""
+    """Empty keys a run the host cannot attribute, which then concludes as an editor run would."""
+    emitting = _emitting()
+    return emitting.open_id if emitting is not None else ""
 
 
 def current_workflow_id() -> str:
-    """The emitting workflow's registry name, read synchronously."""
-    return loaded_workflow.workflow_id(_emitting_open_id())
+    emitting = _emitting()
+    return emitting.name if emitting is not None else ""
 
 
 def _for_host(callback: Callable[[Any], None]) -> Callable[[Any], None]:

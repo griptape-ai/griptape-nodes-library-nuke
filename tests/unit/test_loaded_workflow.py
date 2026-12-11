@@ -1,10 +1,9 @@
-"""Tests for acting on the host's loaded workflows while the engine has others open.
+"""Tests for acting on the host's workflow while the engine has others open.
 
 Load opens the workflow it names, reopening the host's own copy from its file, or takes it as it is
-when an editor tab already has it open. Loading one already in the host's loaded set reloads it;
-loading any other name adds it alongside what is already loaded, closing nothing. A verb names a
-workflow from its own `workflow_id`, or the one loaded workflow when none is given and there is
-only one. With none loaded, verbs report it rather than act on another workflow.
+when an editor tab already has it open, and
+every verb names that workflow until the next load. With none loaded, verbs report it rather than
+act on another workflow.
 """
 
 from __future__ import annotations
@@ -97,27 +96,14 @@ class TestLoad:
         )
         assert engine.open_workflows.find("wf1-open") is not None
 
-    async def test_loading_a_different_name_adds_it_and_closes_nothing(self, engine: FakeEngine) -> None:
-        """Loading is additive: a workflow the host already loaded under another name stays loaded."""
+    async def test_the_next_load_closes_a_workflow_the_host_opened(self, engine: FakeEngine) -> None:
         engine.open_workflows.open("previous")
         loaded_workflow.record("previous", "wf0", opened_by_host=True)
 
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
-        assert _closes(engine) == []
-        assert set(engine.open_workflows.by_id) == {"editor-tab", "previous", "wf1-open"}
-        assert {loaded.name for loaded in loaded_workflow.all_loaded()} == {"wf0", "wf1"}
-
-    async def test_loading_a_different_name_issues_no_busy_check_on_what_is_already_loaded(
-        self, engine: FakeEngine
-    ) -> None:
-        """Nothing of the host's is being replaced, so there is nothing to wait on."""
-        engine.open_workflows.open("previous")
-        loaded_workflow.record("previous", "wf0", opened_by_host=True)
-
-        await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
-
-        assert engine.named_for(GetFlowStateRequest) == []
+        assert _closes(engine) == ["previous"]
+        assert set(engine.open_workflows.by_id) == {"editor-tab", "wf1-open"}
 
     async def test_the_next_load_leaves_a_workflow_the_host_found_open(self, engine: FakeEngine) -> None:
         loaded_workflow.record("editor-tab", "wf0", opened_by_host=False)
@@ -192,6 +178,33 @@ class TestLoad:
         assert result.engine_state_cleared is True
         assert "nothing is loaded now" in str(result.result_details)
         assert loaded_workflow.current() is None
+
+    async def test_a_refused_close_still_loads_the_new_workflow(
+        self, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The new workflow is already open, so the previous one only stays open beside it."""
+        engine.open_workflows.open("previous")
+        loaded_workflow.record("previous", "wf0", opened_by_host=True)
+        monkeypatch.setitem(
+            engine._responses, CloseWorkflowRequest, CloseWorkflowResultFailure(result_details="still running")
+        )
+
+        result = await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
+
+        assert isinstance(result, NukeLoadWorkflowResultSuccess)
+        assert loaded_workflow.current() == loaded_workflow.LoadedWorkflow(
+            open_id="wf1-open", name="wf1", opened_by_host=True
+        )
+        assert "Could not close 'wf0'" in str(result.result_details), "the host must learn it is still open"
+
+    async def test_load_waits_only_on_the_hosts_own_run(self, engine: FakeEngine) -> None:
+        """An editor tab's run is another workflow, so it does not block a load."""
+        engine.open_workflows.open("previous")
+        loaded_workflow.record("previous", "wf0", opened_by_host=True)
+
+        await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
+
+        assert engine.named_for(GetFlowStateRequest)[0] == "previous"
 
 
 class TestVerbs:

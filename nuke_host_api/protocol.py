@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+# Assumed for a host that offers no versions, so it must stay the oldest one a plugin shipped with.
 PROTOCOL_VERSION = 1
 
-# Oldest first; negotiation selects the highest mutual version. A host that sends no
-# client_protocol_versions at all is assumed to speak PROTOCOL_VERSION, not the newest member
-# here, so bumping this tuple never changes what a silent (old) client is assumed to support.
-# Version 2 adds multi-workflow support: workflow_id becomes a required selector on the verbs
-# that act on a loaded workflow, instead of an optional guard against the one loaded workflow.
+# Loads add to the host's loaded workflows instead of replacing them.
+MULTI_WORKFLOW_PROTOCOL_VERSION = 2
+
+# Oldest first; negotiation selects the highest mutual version.
 SUPPORTED_PROTOCOL_VERSIONS = (1, 2)
 
 

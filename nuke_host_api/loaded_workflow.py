@@ -1,9 +1,8 @@
 """The workflows the host's loads named, the only ones host verbs act on while the engine has others open.
 
-A host may load more than one workflow. Most functions here take an optional ``selector`` — a
-registry name or open id — naming which loaded workflow to act on. Omitted, it means "the one
-loaded workflow": fine when there is exactly one, and an ``AmbiguousWorkflowError`` when there is
-more than one and the caller must name one with ``workflow_id`` on the request.
+A version 1 host holds at most one, because its loads replace; a multi-workflow host may hold
+several. Functions take an optional ``selector`` naming one; omitted, it means the one loaded
+workflow, and ``AmbiguousWorkflowError`` when there are several.
 """
 
 from __future__ import annotations
@@ -30,6 +29,9 @@ class LoadedWorkflow:
     name: str
     # False for a workflow the host found open, such as an editor tab, which the host never closes.
     opened_by_host: bool
+
+
+AMBIGUOUS_REASON = "more than one workflow is loaded, so the request must name one with workflow_id."
 
 
 class AmbiguousWorkflowError(Exception):
@@ -76,9 +78,20 @@ def resolve(selector: str = "") -> LoadedWorkflow | None:
         return _find(selector)
     loaded = all_loaded()
     if len(loaded) > 1:
-        msg = "more than one workflow is loaded; name one with workflow_id."
-        raise AmbiguousWorkflowError(msg)
+        raise AmbiguousWorkflowError(AMBIGUOUS_REASON)
     return loaded[0] if loaded else None
+
+
+def emitted_by(open_id: str | None) -> LoadedWorkflow | None:
+    """The loaded workflow that emitted work bound to ``open_id``. Never raises, because it runs in event callbacks.
+
+    Work bound to no workflow belongs to the lone loaded workflow, as it did before several could
+    be loaded; with several loaded it belongs to none of them.
+    """
+    if open_id:
+        return _LOADED.get(open_id)
+    loaded = all_loaded()
+    return loaded[0] if len(loaded) == 1 else None
 
 
 def current(selector: str = "") -> LoadedWorkflow | None:

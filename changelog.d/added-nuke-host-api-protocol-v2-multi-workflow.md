@@ -1,3 +1,3 @@
-- The Nuke host API gains protocol version 2: a connected host can load and run more than one
-  workflow at a time by naming `workflow_id` on each request, instead of one load replacing the
-  last. A host still speaking protocol version 1 is unaffected.
+- The Nuke host API supports protocol version 2. A host that negotiates it can load more than one
+  workflow and run them at the same time, naming each with `workflow_id`. A host on protocol
+  version 1 keeps the old behavior: each load replaces the previous one.

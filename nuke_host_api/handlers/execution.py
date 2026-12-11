@@ -18,11 +18,7 @@ from nuke_host_api.events import (
     NukeGetExecutionStateResultFailure,
     NukeGetExecutionStateResultSuccess,
 )
-from nuke_host_api.loaded_workflow import AmbiguousWorkflowError
-
-
-def _ambiguous_because() -> str:
-    return "more than one workflow is loaded; name one with workflow_id."
+from nuke_host_api.loaded_workflow import AMBIGUOUS_REASON, AmbiguousWorkflowError
 
 
 def _not_loaded_because(workflow_id: str) -> str:
@@ -44,7 +40,7 @@ async def handle_execute_workflow(
         return failure(
             NukeExecuteWorkflowResultFailure,
             attempted=_attempted(request),
-            because=_ambiguous_because(),
+            because=AMBIGUOUS_REASON,
             error=ValueError,
             workflow_id=request.workflow_id,
         )
@@ -148,7 +144,7 @@ async def handle_get_execution_state(
         loaded = loaded_workflow.resolve(request.workflow_id)
     except AmbiguousWorkflowError:
         return failure(
-            NukeGetExecutionStateResultFailure, attempted=attempted, because=_ambiguous_because(), error=ValueError
+            NukeGetExecutionStateResultFailure, attempted=attempted, because=AMBIGUOUS_REASON, error=ValueError
         )
     if loaded is None:
         return failure(
@@ -202,7 +198,7 @@ async def handle_cancel_execution(
         loaded = loaded_workflow.resolve(request.workflow_id)
     except AmbiguousWorkflowError:
         return failure(
-            NukeCancelExecutionResultFailure, attempted=attempted, because=_ambiguous_because(), error=ValueError
+            NukeCancelExecutionResultFailure, attempted=attempted, because=AMBIGUOUS_REASON, error=ValueError
         )
     if loaded is None:
         return failure(
