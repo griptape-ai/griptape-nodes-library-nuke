@@ -122,8 +122,9 @@ async def test_a_run_that_never_reaches_end_flow_is_published_as_failed(
     tmp_path: Any, monkeypatch: Any, verdicts: list[NukeExecutionStateEvent]
 ) -> None:
     """The engine reports success when a control chain stops short (griptape-nodes-engine#6210)."""
-    build_start_canary_end_flow(tmp_path, monkeypatch, file_name="outcome_no_end", data_node_name=DATA_NODE)
-    _rewire_control("Start", "End", via=DATA_NODE)
+    workflow = build_start_canary_end_flow(tmp_path, monkeypatch, file_name="outcome_no_end", data_node_name=DATA_NODE)
+    with GriptapeNodes.get_instance().bind_workflow(workflow):
+        _rewire_control("Start", "End", via=DATA_NODE)
     await _load("outcome_no_end")
     # Stands in for any node the engine finishes without following, like a Subflow Node Group.
     monkeypatch.setattr(_data_node(), "get_next_control_output", lambda: None)
@@ -139,8 +140,11 @@ async def test_a_run_that_never_reaches_end_flow_is_published_as_failed(
 async def test_an_end_flow_renamed_since_the_last_save_still_counts_as_reached(
     tmp_path: Any, monkeypatch: Any, verdicts: list[NukeExecutionStateEvent]
 ) -> None:
-    build_start_canary_end_flow(tmp_path, monkeypatch, file_name="outcome_renamed_end", data_node_name=DATA_NODE)
-    renamed = GriptapeNodes.handle_request(RenameObjectRequest(object_name="End", requested_name="Final"))
+    workflow = build_start_canary_end_flow(
+        tmp_path, monkeypatch, file_name="outcome_renamed_end", data_node_name=DATA_NODE
+    )
+    with GriptapeNodes.get_instance().bind_workflow(workflow):
+        renamed = GriptapeNodes.handle_request(RenameObjectRequest(object_name="End", requested_name="Final"))
     assert renamed.succeeded(), renamed
     await _load("outcome_renamed_end")
 
