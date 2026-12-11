@@ -7,6 +7,7 @@ import pytest
 
 from execution.direct import DirectSubprocessProvider, sanitize_nuke_launch_env
 from execution.installations import resolve_headless_launch
+from execution.provider import JobStatus
 from nuke_runner.manifest import JobManifest, ManifestOutput
 
 NUKE_EXE = os.environ.get("NUKE_EXECUTABLE")
@@ -31,6 +32,6 @@ def test_runner_executes_constant_write_node_and_produces_output(tmp_path: pathl
     handle = provider.submit(manifest)
     result = provider.result(handle)
 
-    assert result.return_code == 0, f"runner exited {result.return_code}"
+    assert result.status is JobStatus.SUCCEEDED, result.completion_error or "\n".join(result.log)
     assert result.outputs.get("result") == out_path
     assert os.path.exists(out_path), "output PNG was not written"

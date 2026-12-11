@@ -10,6 +10,7 @@ import pytest
 
 from execution.direct import DirectSubprocessProvider, sanitize_nuke_launch_env
 from execution.installations import resolve_headless_launch
+from execution.provider import JobStatus
 from nuke_runner.manifest import JobManifest, ManifestInput, ManifestOutput
 
 NUKE_EXE = os.environ.get("NUKE_EXECUTABLE")
@@ -83,7 +84,9 @@ def _run(script: str, frames_dir: str, out_dir: pathlib.Path, first: int | None,
     env = sanitize_nuke_launch_env(os.environ, {})
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
     provider = DirectSubprocessProvider(launch, env=env)
-    return provider.result(provider.submit(manifest))
+    result = provider.result(provider.submit(manifest))
+    assert result.status is JobStatus.SUCCEEDED, result.completion_error or "\n".join(result.log[-20:])
+    return result
 
 
 def test_sequence_input_renders_every_frame_distinctly(

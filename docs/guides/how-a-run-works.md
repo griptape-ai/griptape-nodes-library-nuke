@@ -50,6 +50,8 @@ If the node has no annotated inputs or outputs, it warns near Script Path and fa
 
 An unreadable sidecar fails the run with the file path and repair steps. If the sidecar and the node have different ports or controls, click **Refresh UI** before rendering or baking.
 
+If the launcher cannot start, `result_details` names the launcher and gives the operating system error. If it exits with an error, `result_details` starts with "FAILURE: Nuke exited with return code" and includes the last five lines of stderr when available. An exit code of 0 still requires the Nuke runner to confirm success, even when there are no outputs. A runner failure reported through a wrapper that exits 0 still fails the render.
+
 Nuke renders each sequence to a temporary location. It must write a nonempty file for every frame in the requested range before the sequence is published. When Nuke exits normally, the node lists missing or incomplete outputs in Status and publishes the verified ones. The run fails if no declared outputs can be published. A nonzero Nuke exit leaves the existing published outputs untouched. If a file write fails during sequence publication, the node fails and withholds the sequence output. Frames already replaced during that publication remain on disk.
 
 Expand **Logs** on the node for a selection of Nuke's messages. The node keeps errors and warnings first and reports when it omits lines. After a nonzero exit, **Status** also includes the end of Nuke's error output when available.
@@ -76,4 +78,6 @@ Both buttons report "Nuke executable is not configured for this direct launch" w
 
 - "Set 'Baked Script Output Path' first." when the path is empty.
 - "Baked copy saved to:" followed by the path on success.
+- "Could not start Nuke launcher" followed by the command name and OS error if the launch fails.
 - "Bake failed (exit N):" followed by the last 10 lines of Nuke's log when Nuke exits with an error.
+- If the launcher exits successfully, the bake still requires the runner to confirm success and report the path of the saved copy.

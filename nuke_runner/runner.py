@@ -124,12 +124,11 @@ def main() -> None:
         msg = f"FATAL: {exc}"
         print(msg, file=sys.stderr)
         errors.append(msg)
-    finally:
-        # Always write the output manifest so the provider never reads a missing file.
-        with open(args.output_manifest, "w", encoding="utf-8") as f:
-            json.dump({"outputs": outputs}, f)
 
-    sys.exit(1 if errors else 0)
+    succeeded = not errors
+    with open(args.output_manifest, "w", encoding="utf-8") as f:
+        json.dump({"succeeded": succeeded, "outputs": outputs if succeeded else {}}, f)
+    sys.exit(0 if succeeded else 1)
 
 
 if __name__ == "__main__":
