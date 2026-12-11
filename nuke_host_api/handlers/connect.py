@@ -72,8 +72,12 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
     attempt = host_claim.claim(client, force=request.force)
 
     if not attempt.granted:
-        running = await flow_run.busy()
-        workflow_id = loaded_workflow.workflow_id()
+        running = await flow_run.engine_busy()
+        try:
+            workflow_id = loaded_workflow.workflow_id()
+        except loaded_workflow.AmbiguousWorkflowError:
+            # More than one workflow is loaded; naming one here would be arbitrary.
+            workflow_id = ""
         activity = f"A workflow{f' ({workflow_id})' if workflow_id else ''} is running now. " if running else ""
         return failure(
             NukeConnectResultFailure,

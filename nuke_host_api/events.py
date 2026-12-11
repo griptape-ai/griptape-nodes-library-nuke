@@ -199,6 +199,8 @@ class NukeExecuteWorkflowResultFailure(WorkflowNotAlteredMixin, ResultPayloadFai
 class NukeGetExecutionStateRequest(RequestPayload):
     """Reads live state because notifications are not replayed."""
 
+    workflow_id: str = ""
+
 
 @dataclass
 @PayloadRegistry.register
@@ -221,6 +223,7 @@ class NukeGetExecutionStateResultFailure(WorkflowNotAlteredMixin, ResultPayloadF
 @PayloadRegistry.register
 class NukeGetParameterValuesRequest(RequestPayload):
     sections: list[str] = field(default_factory=list)
+    workflow_id: str = ""
 
 
 @dataclass
@@ -247,6 +250,7 @@ class NukeSetParameterValuesRequest(RequestPayload):
     """Writes are refused during execution because the engine does not expose parameter-read timing."""
 
     inputs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    workflow_id: str = ""
 
 
 @dataclass
@@ -267,6 +271,8 @@ class NukeSetParameterValuesResultFailure(WorkflowNotAlteredMixin, ResultPayload
 @PayloadRegistry.register
 class NukeCancelExecutionRequest(RequestPayload):
     """Ask the engine to stop what it is executing."""
+
+    workflow_id: str = ""
 
 
 @dataclass
@@ -384,6 +390,9 @@ class NukeNodeStateEvent(AppPayload):
     node_name: str
     state: str
     detail: str = ""
+    # Which loaded workflow this is about, so a host tracking several can route it. Empty when
+    # the host has only ever loaded one, as every build before multi-workflow support did.
+    workflow_id: str = ""
 
 
 @dataclass
@@ -392,6 +401,7 @@ class NukeParameterValueEvent(AppPayload):
     node_name: str
     parameter_name: str
     value: dict[str, Any]
+    workflow_id: str = ""
 
 
 @dataclass
@@ -400,6 +410,7 @@ class NukeExecutionNodesEvent(AppPayload):
     """Subflow events are not identifiable, and an empty list marks top-level completion."""
 
     involved_nodes: list[str]
+    workflow_id: str = ""
 
 
 @dataclass
@@ -410,3 +421,4 @@ class NukeExecutionStateEvent(AppPayload):
     state: str
     terminal_node: str = ""
     detail: str = ""
+    workflow_id: str = ""

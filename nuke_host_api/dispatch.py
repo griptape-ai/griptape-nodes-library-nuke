@@ -28,8 +28,8 @@ def verb[R: RequestPayload](
     driven on a side loop with the engine's loop blocked, starving event publication for as
     long as the handler runs.
 
-    Handlers run bound to the host's loaded workflow so their engine requests name it. Load opts
-    out because it closes that workflow partway through.
+    Handlers run bound to the workflow their request names, or the host's one loaded workflow when
+    it names none. Load opts out because it closes that workflow partway through.
     """
 
     def decorate(
@@ -42,7 +42,8 @@ def verb[R: RequestPayload](
                 raise TypeError(msg)
             if not bind_loaded_workflow:
                 return await handler(request)
-            with loaded_workflow.bound():
+            selector = getattr(request, "workflow_id", "") or ""
+            with loaded_workflow.bound(selector):
                 return await handler(request)
 
         return guarded

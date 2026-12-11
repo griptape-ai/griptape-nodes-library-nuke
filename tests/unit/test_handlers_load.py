@@ -11,7 +11,11 @@ from typing import Any
 
 import pytest
 from griptape_nodes.node_library.workflow_registry import WorkflowShape
-from griptape_nodes.retained_mode.events.context_events import OpenWorkflowRequest, OpenWorkflowResultFailure
+from griptape_nodes.retained_mode.events.context_events import (
+    CloseWorkflowRequest,
+    OpenWorkflowRequest,
+    OpenWorkflowResultFailure,
+)
 from griptape_nodes.retained_mode.events.execution_events import (
     GetFlowStateRequest,
     GetFlowStateResultSuccess,
@@ -65,22 +69,28 @@ class TestLoadWorkflow:
         assert opened.workflow_name == "wf1"
 
     async def test_a_load_forgets_the_previous_graphs_verdict(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Reloading the same id still discards the graph the verdict described."""
-        run_outcome.conclude("wf1 broke", "wf1")
+        """Reloading the same id still discards the graph the verdict described.
+
+        The fake engine reopens a name under a deterministic id, so a prior load's verdict,
+        seeded here under that same id, stands in for one left behind by a real previous load.
+        """
+        run_outcome.conclude("wf1-open", "wf1 broke", "wf1")
         use_engine(monkeypatch, load_responses())
 
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
-        assert run_outcome.last("wf1") is None
+        assert run_outcome.last("wf1-open", "wf1") is None
 
-    async def test_an_execute_cannot_start_while_a_load_is_in_flight(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        use_engine(monkeypatch, load_responses())
+    async def test_a_reload_reserves_the_run_slot_for_the_whole_operation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The reservation must cover the registry lookup too, not just the close-and-reopen."""
+        use_engine(monkeypatch, load_responses(), loaded="wf1")
         held: list[bool] = []
         lookup = engine.lookup_workflow
 
         async def spy(workflow_id: str) -> engine.WorkflowLookup:
-            with flow_run.reserve() as reserved:
-                held.append(not reserved)
+            held.append(flow_run.pending("wf1-open"))
             return await lookup(workflow_id)
 
         monkeypatch.setattr(engine, "lookup_workflow", spy)
@@ -88,7 +98,29 @@ class TestLoadWorkflow:
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
         assert held == [True]
-        assert flow_run.pending() is False
+        assert flow_run.pending("wf1-open") is False
+
+    async def test_loading_a_different_workflow_succeeds_while_the_hosts_workflow_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Loading is additive: it must not touch a workflow the host already loaded and is running."""
+        engine = use_engine(monkeypatch, load_responses({GetFlowStateRequest: BUSY_FLOW}), loaded="wf0")
+
+        result = await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
+
+        assert isinstance(result, NukeLoadWorkflowResultSuccess)
+        assert engine.open_workflows.find("wf0-open") is not None
+        assert not any(isinstance(r, CloseWorkflowRequest) for r in engine.requests)
+
+    async def test_reload_refuses_while_that_workflow_is_executing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Reloading replaces the running copy, and the host would lose track of its own run."""
+        engine = use_engine(monkeypatch, load_responses({GetFlowStateRequest: BUSY_FLOW}), loaded="wf1")
+
+        result = await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
+
+        assert isinstance(result, NukeLoadWorkflowResultFailure)
+        assert result.engine_state_cleared is False
+        assert not any(isinstance(r, CloseWorkflowRequest) for r in engine.requests)
 
     async def test_declared_parameters_match_what_describe_publishes(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A host must not have to call describe as well, nor learn a second descriptor shape."""
@@ -202,16 +234,6 @@ class TestLoadWorkflow:
 
         assert isinstance(result, NukeLoadWorkflowResultFailure)
         assert engine.requests == []
-
-    async def test_refuses_while_the_hosts_workflow_is_executing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Loading replaces the workflow the host's run belongs to, and the host would lose track of it."""
-        engine = use_engine(monkeypatch, load_responses({GetFlowStateRequest: BUSY_FLOW}), loaded="wf0")
-
-        result = await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
-
-        assert isinstance(result, NukeLoadWorkflowResultFailure)
-        assert result.engine_state_cleared is False
-        assert not _loaded(engine)
 
     async def test_another_workflows_run_does_not_block_a_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """With nothing loaded there is no host run to wait for, whatever an editor tab is running."""

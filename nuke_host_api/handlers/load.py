@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-
 from griptape_nodes.retained_mode.events.context_events import (
     CloseWorkflowRequest,
     CloseWorkflowResultSuccess,
@@ -24,14 +22,12 @@ from nuke_host_api.events import (
 )
 from nuke_host_api.protocol import PARAMETER_SECTIONS
 
-logger = logging.getLogger("griptape_nodes")
-
 
 @verb(NukeLoadWorkflowRequest, bind_loaded_workflow=False)
 async def handle_load_workflow(
     request: NukeLoadWorkflowRequest,
 ) -> NukeLoadWorkflowResultSuccess | NukeLoadWorkflowResultFailure:
-    """Validate before loading because loading replaces the workflow the host's verbs act on."""
+    """Load a workflow, adding it to the host's loaded set. Loading one already loaded reloads it."""
     if request.workflow_id and request.file_path:
         return failure(
             NukeLoadWorkflowResultFailure,
@@ -50,24 +46,7 @@ async def handle_load_workflow(
             error=ValueError,
         )
 
-    # Held for the whole load so an execute cannot start on the graph being torn down.
-    with flow_run.reserve() as reserved:
-        if reserved and not await _host_workflow_running():
-            return await _load(request)
-
-    return failure(
-        NukeLoadWorkflowResultFailure,
-        attempted=f"to load '{request.workflow_id or request.file_path}'",
-        because=(
-            "the engine is already executing or loading a workflow, and loading replaces the one in use. "
-            "Wait for it to finish, or cancel a run with NukeCancelExecutionRequest, then retry."
-        ),
-        workflow_id=request.workflow_id,
-    )
-
-
-async def _host_workflow_running() -> bool:
-    return await loaded_workflow.running()
+    return await _load(request)
 
 
 async def _load(request: NukeLoadWorkflowRequest) -> NukeLoadWorkflowResultSuccess | NukeLoadWorkflowResultFailure:
@@ -85,6 +64,35 @@ async def _load(request: NukeLoadWorkflowRequest) -> NukeLoadWorkflowResultSucce
 
     attempted = f"to load workflow '{workflow_id}'"
 
+    # A workflow already in the host's loaded set is reloaded, not added again: the host's own
+    # copy is closed first so it reopens from its file, which resets values and picks up changes
+    # on disk. Any other loaded workflow is untouched; loading does not replace it. An editor
+    # tab's copy of this same name is never closed. The reservation covers the whole reload,
+    # including the registry lookup below, so a concurrent execute cannot start on the copy
+    # being torn down.
+    previous = loaded_workflow.current(workflow_id)
+    if previous is not None and previous.opened_by_host and previous.name == workflow_id:
+        with flow_run.reserve(previous.open_id) as reserved:
+            if not reserved or await loaded_workflow.running(previous.open_id):
+                return failure(
+                    NukeLoadWorkflowResultFailure,
+                    attempted=attempted,
+                    because=(
+                        f"'{workflow_id}' is already executing or loading, and reloading replaces the copy "
+                        "in use. Wait for it to finish, or cancel a run with NukeCancelExecutionRequest, "
+                        "then retry."
+                    ),
+                    workflow_id=workflow_id,
+                )
+            return await _open(workflow_id, attempted, previous)
+
+    # Nothing of the host's is being replaced, so there is nothing to reserve against.
+    return await _open(workflow_id, attempted, None)
+
+
+async def _open(
+    workflow_id: str, attempted: str, previous: loaded_workflow.LoadedWorkflow | None
+) -> NukeLoadWorkflowResultSuccess | NukeLoadWorkflowResultFailure:
     # Checked first, so an unknown name never reaches the engine as an open.
     found = await engine.lookup_workflow(workflow_id)
     if not found.registry_readable:
@@ -104,11 +112,8 @@ async def _load(request: NukeLoadWorkflowRequest) -> NukeLoadWorkflowResultSucce
             workflow_id=workflow_id,
         )
 
-    previous = loaded_workflow.current()
-    # The host's own copy is closed first so it reopens from its file, which resets values and picks
-    # up changes on disk. An editor tab's copy is never closed.
     reloading = False
-    if previous is not None and previous.opened_by_host and previous.name == workflow_id:
+    if previous is not None:
         closed = await engine.request(CloseWorkflowRequest(workflow_id=previous.open_id), CloseWorkflowResultSuccess)
         if closed.value is None:
             return failure(
@@ -120,8 +125,8 @@ async def _load(request: NukeLoadWorkflowRequest) -> NukeLoadWorkflowResultSucce
                 ),
                 workflow_id=workflow_id,
             )
-        loaded_workflow.forget()
-        previous = None
+        loaded_workflow.forget(previous.open_id)
+        run_outcome.clear(previous.open_id)
         reloading = True
 
     # Opened before any other workflow is closed, so a failed open leaves the host's previous
@@ -139,21 +144,17 @@ async def _load(request: NukeLoadWorkflowRequest) -> NukeLoadWorkflowResultSucce
             engine_state_cleared=reloading,
         )
     open_id = opened.value.open_workflow.workflow_id
+    # already_open is True here only for an editor tab's copy: the host's own copy of this name,
+    # if any, was just closed above, so a host reload always reopens as a fresh, host-owned open.
     opened_by_host = not opened.value.already_open
 
-    left_open = None
-    if previous is not None and previous.open_id == open_id:
-        # An editor tab's copy loaded again stays the editor's.
-        opened_by_host = previous.opened_by_host
-    elif previous is not None and previous.opened_by_host:
-        left_open = await _close_previous(previous)
-
     loaded_workflow.record(open_id, workflow_id, opened_by_host=opened_by_host)
-    # A load replaces the graph a previous verdict described.
-    run_outcome.clear()
+    run_outcome.clear(open_id)
 
-    declared_shape = shape.with_saved_defaults(await loaded_workflow.declared_shape(), shape.workflow_shape(entry))
-    with loaded_workflow.bound():
+    declared_shape = shape.with_saved_defaults(
+        await loaded_workflow.declared_shape(open_id), shape.workflow_shape(entry)
+    )
+    with loaded_workflow.bound(open_id):
         input_values, output_values, unavailable = await parameter_values.read_sections(
             declared_shape, list(PARAMETER_SECTIONS)
         )
@@ -166,15 +167,5 @@ async def _load(request: NukeLoadWorkflowRequest) -> NukeLoadWorkflowResultSucce
         input_values=input_values,
         output_values=output_values,
         unavailable=unavailable,
-        result_details=" ".join(filter(None, [f"Loaded workflow '{workflow_id}' for a host client.", left_open])),
+        result_details=f"Loaded workflow '{workflow_id}' for a host client.",
     )
-
-
-async def _close_previous(previous: loaded_workflow.LoadedWorkflow) -> str | None:
-    """Close the workflow the host opened for its previous load, returning why it stayed open, if it did."""
-    closed = await engine.request(CloseWorkflowRequest(workflow_id=previous.open_id), CloseWorkflowResultSuccess)
-    if closed.value is not None:
-        return None
-    left_open = f"Could not close '{previous.name}', which Nuke opened for its previous load, so it is still open: {closed.details}"
-    logger.warning("Nuke host API: %s", left_open)
-    return left_open

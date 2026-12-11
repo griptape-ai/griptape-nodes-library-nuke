@@ -27,11 +27,11 @@ if TYPE_CHECKING:
 @pytest.fixture(autouse=True)
 def _no_detached_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Discard detached tasks bound to a closed test loop."""
-    monkeypatch.setattr(flow_run, "_RUN", None)
-    monkeypatch.setattr(flow_run, "_RESERVED", False)
-    monkeypatch.setattr(flow_run, "_CANCELS", set())
-    monkeypatch.setattr(loaded_workflow, "_LOADED", None)
-    run_outcome.clear()
+    monkeypatch.setattr(flow_run, "_RUN", {})
+    monkeypatch.setattr(flow_run, "_RESERVED", set())
+    monkeypatch.setattr(flow_run, "_CANCELS", {})
+    monkeypatch.setattr(loaded_workflow, "_LOADED", {})
+    run_outcome.clear_all()
 
 
 class _DroppingEventManager:

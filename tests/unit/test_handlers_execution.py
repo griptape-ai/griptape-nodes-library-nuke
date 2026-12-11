@@ -440,7 +440,7 @@ class TestExecuteWorkflow:
         use_engine(monkeypatch, execute_responses(), loaded="wf1")
 
         await handle_execute_workflow(NukeExecuteWorkflowRequest(workflow_id="wf1"))
-        run_outcome.note_node_resolved("End Flow")
+        run_outcome.note_node_resolved("wf1-open", "End Flow")
         await settled()
 
         assert [payload.state for payload in published] == [ExecutionState.SUCCEEDED]
@@ -583,7 +583,7 @@ class TestGetExecutionState:
     async def test_a_verdict_for_a_workflow_no_longer_loaded_is_not_reported(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        run_outcome.conclude("wf1 broke", "wf1")
+        run_outcome.conclude("wf1-open", "wf1 broke", "wf1")
         use_engine(monkeypatch, execute_responses(), loaded="wf2")
 
         result = await handle_get_execution_state(NukeGetExecutionStateRequest())

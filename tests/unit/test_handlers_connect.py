@@ -287,7 +287,7 @@ async def test_a_refusal_reports_the_workflow_the_engine_is_running(monkeypatch:
 
 async def test_a_refusal_reports_a_run_the_engine_has_not_started_yet() -> None:
     host_claim.claim("Nuke shot_040", force=False)
-    with flow_run.reserve():
+    with flow_run.reserve("wf1-open"):
         result = await handle_connect(NukeConnectRequest(client_name="Nuke shot_112"))
     assert isinstance(result, NukeConnectResultFailure)
     assert result.running is True

@@ -48,8 +48,8 @@ Binding rules:
 
 `NukeListWorkflowsRequest` and `NukeDescribeWorkflowRequest` read the engine's registry and
 answer for any registered workflow, loaded or not. The execution and parameter-value verbs
-answer for the graph the engine currently holds and need `NukeLoadWorkflowRequest` first. The
-project verbs read and change engine-wide project state and need no loaded workflow:
+answer for a graph the host has loaded and need `NukeLoadWorkflowRequest` first. The project
+verbs read and change engine-wide project state and need no loaded workflow:
 
 | Verb | Needs a loaded workflow | Takes a `workflow_id` |
 |---|---|---|
@@ -63,16 +63,24 @@ project verbs read and change engine-wide project state and need no loaded workf
 | `NukeSetCurrentProjectRequest` | no | no |
 | `NukeDescribeProjectRequest` | no | no |
 | `NukeLoadWorkflowRequest` | no, it is what loads one | yes, or a `file_path` |
-| `NukeExecuteWorkflowRequest` | yes | optional, and must match what is loaded |
-| `NukeGetParameterValuesRequest` | yes | no |
-| `NukeSetParameterValuesRequest` | yes | no |
-| `NukeGetExecutionStateRequest` | yes | no |
-| `NukeCancelExecutionRequest` | yes | no |
+| `NukeExecuteWorkflowRequest` | yes | optional; selects among several loaded, required if more than one is loaded |
+| `NukeGetParameterValuesRequest` | yes | optional; same rule as execute |
+| `NukeSetParameterValuesRequest` | yes | optional; same rule as execute |
+| `NukeGetExecutionStateRequest` | yes | optional; same rule as execute |
+| `NukeCancelExecutionRequest` | yes | optional; same rule as execute |
 
 A parameter's live value exists on a loaded node, so no read verb can select one by
 `workflow_id`: for an unloaded workflow there is nothing to read. Loading is the only way to
-make one readable, and it switches the workflow the host's verbs act on, so it is a verb of its
-own rather than something a read does on a host's behalf.
+make one readable.
+
+**Loading is additive.** `NukeLoadWorkflowRequest` adds the workflow it names to the host's
+loaded set rather than replacing what is already loaded — a host can load and act on more than
+one workflow at a time. Loading a name already in that set reloads it (closing the host's own
+copy and reopening it from its file, which resets values and picks up changes on disk); loading
+any other name leaves every other loaded workflow untouched. When exactly one workflow is
+loaded, every verb above may omit `workflow_id` and it means that one; once more than one is
+loaded, a verb that omits it is refused as ambiguous. The notifications below likewise carry a
+`workflow_id` field naming which loaded workflow they are about.
 
 ## Connecting
 
@@ -743,13 +751,13 @@ the declared parameters and their current values, for both sides, in one reply. 
 before `NukeExecuteWorkflowRequest`, `NukeGetParameterValuesRequest`, or
 `NukeGetExecutionStateRequest` can answer for the workflow a host means.
 
-**Switches the host's workflow.** Loading opens the requested workflow from its file, so loading
-the one this host opened again resets its values and picks up changes on disk. A workflow an
-editor user already has open is taken as it is, unsaved edits included, and never closed. Any
-other workflow this host opened is closed once the new one is open; if the engine refuses, the load
-still succeeds and `result_details` says so. Other open workflows stay open. Confirm with the
-artist before sending it. A failed load leaves the previous workflow loaded, unless it was a
-reload (see below).
+**Adds to the host's loaded set.** Loading a workflow this host has not already loaded opens it
+alongside whatever else the host already loaded; nothing else is closed. Loading one the host
+already loaded reopens it from its file, so loading it again resets its values and picks up
+changes on disk — that one, and only that one, is closed first; if the engine refuses to close
+it, the load still succeeds and `result_details` says so. A workflow an editor user already has
+open is taken as it is, unsaved edits included, and never closed. A failed load leaves whatever
+was loaded before unchanged, including the one being reloaded if it was a reload (see below).
 
 The `inputs` and `outputs` a load reports are read from the graph as it stands, so an editor
 user's unsaved Start Flow and End Flow edits count. `NukeDescribeWorkflowRequest` reads the
@@ -891,7 +899,7 @@ began. The run's verdict arrives later as exactly one
 
 | Request field | Type | Default | Notes |
 |---|---|---|---|
-| `workflow_id` | `str` | `""` | Optional. Empty runs whatever the host loaded. Set, it must be the loaded workflow or the request is refused |
+| `workflow_id` | `str` | `""` | Optional while exactly one workflow is loaded, where empty means that one. Required once more than one is loaded; naming one not loaded is refused |
 | `inputs` | `dict[str, dict[str, Any]]` | `{}` | `{node: {parameter: value}}` keyed by describe's `node` and `parameter`. Plain JSON values, or a value in the shape a read returns: a media entry is sent to the engine as its `path`. See [Setting a sequence](#setting-a-sequence) |
 | `unresolve_first` | `bool` | `false` | Unresolve every node in the flow before starting, so nodes left resolved by an earlier run compute again instead of being reused |
 
@@ -971,21 +979,24 @@ The refusal doesn't fire when `inputs` carries no parameters, whether it is `{}`
 node entries like `{"Start Flow": {}}`. With nothing to check, what the workflow declares
 does not bear on the run, so a graph that declares nothing still executes.
 
-A `workflow_id` naming anything other than the loaded workflow is refused, not loaded.
-Honouring it would make execute destructive; ignoring it would run a workflow the host did not
-ask for while reporting success. The refusal names both ids and says to load first.
+A `workflow_id` naming a workflow the host has not loaded is refused, not loaded. Honouring it
+would make execute destructive; ignoring it would run a workflow the host did not ask for while
+reporting success. The refusal names what is loaded and says to load first.
 
-Nothing loaded is also a refusal, naming `NukeLoadWorkflowRequest`.
+Nothing loaded is also a refusal, naming `NukeLoadWorkflowRequest`. So is omitting `workflow_id`
+once more than one workflow is loaded: with more than one candidate, there is no "whatever the
+host loaded" to default to.
 
-One execution at a time. Starting a run while one is in progress returns
-`NukeExecuteWorkflowResultFailure` rather than displacing it, because the engine threads no
-execution identifier through its execution events: a second run's notifications would be
-indistinguishable from the first's, and a cancel could not say which to stop. The guard covers
-the first execute's preflight and the gap before the engine reports the flow running, so a racing
-execute is refused before writing any input. Since a run no
-longer occupies the engine, this refusal is what a second host gets mid-run rather than a
-request that waits. An execution id would arrive as an added field, which a tolerant parser
-already handles.
+One execution at a time **per loaded workflow**. Starting a run while one is already in progress
+for that same `workflow_id` returns `NukeExecuteWorkflowResultFailure` rather than displacing it,
+because the engine threads no execution identifier through its execution events: a second run of
+the same workflow's notifications would be indistinguishable from the first's, and a cancel could
+not say which to stop. A different loaded workflow may run at the same time; its notifications
+carry its own `workflow_id`. The guard covers the first execute's preflight and the gap before the
+engine reports the flow running, so a racing execute of the same workflow is refused before
+writing any input. Since a run no longer occupies the engine, this refusal is what a second host
+gets mid-run rather than a request that waits. An execution id would arrive as an added field,
+which a tolerant parser already handles.
 
 Inputs are applied before the flow starts, so a refusal to unresolve carries the same
 `applied_inputs`/`rejected_inputs` a success would have, reporting what is now live on the
@@ -1005,7 +1016,11 @@ mid-execution or dropped its connection has permanently missed events; this call
 current truth read live from the engine, with no cache that could disagree. It is also how
 a host checks whether it may start another run.
 
-No request fields. Reports execution state only; a workflow's parameter values are a separate
+| Request field | Type | Default | Notes |
+|---|---|---|---|
+| `workflow_id` | `str` | `""` | Optional while exactly one workflow is loaded, where empty means that one. Required once more than one is loaded |
+
+Reports execution state only; a workflow's parameter values are a separate
 read, `NukeGetParameterValuesRequest`, because each one costs an engine round trip per parameter and
 a host polling only for liveness should not pay for it.
 
@@ -1033,9 +1048,8 @@ a host polling only for liveness should not pay for it.
 
 The bulk value-reading path. Reads every declared start-flow or end-flow parameter's
 current value in one call instead of one `GetParameterValueRequest`-per-parameter round trip a
-host would otherwise have to issue itself. Values exist only for the loaded graph, so this
-takes no `workflow_id`: it always answers for whatever `NukeLoadWorkflowRequest` most recently
-loaded.
+host would otherwise have to issue itself. Values exist only for a loaded graph, so `workflow_id`
+selects which loaded workflow to read, the same way it does for execute.
 
 `NukeLoadWorkflowRequest` already returns these values once. This is the verb for reading them
 again: after a run finishes, or after a reconnect that missed every notification. Both go
@@ -1044,6 +1058,7 @@ through one reader in the library, so they cannot disagree.
 | Request field | Type | Default | Notes |
 |---|---|---|---|
 | `sections` | `list[str]` | `[]` | One or more of `inputs`, `outputs`. Empty means both. An unrecognized name is refused, not silently ignored |
+| `workflow_id` | `str` | `""` | Optional while exactly one workflow is loaded, where empty means that one. Required once more than one is loaded |
 
 | `NukeGetParameterValuesResultSuccess` field | Type | Notes |
 |---|---|---|
@@ -1116,15 +1131,16 @@ A name outside `inputs`/`outputs` fails rather than answering with nothing:
 
 ### NukeSetParameterValuesRequest
 
-The write half of `NukeGetParameterValuesRequest`: sets values on the loaded workflow's
+The write half of `NukeGetParameterValuesRequest`: sets values on a loaded workflow's
 declared inputs without starting a run, for a host that wants to stay live with the engine as
 an artist edits a knob rather than only diverging locally until the next
-`NukeExecuteWorkflowRequest`. Loaded-state-addressed like the read verb, so it takes no
-`workflow_id` either.
+`NukeExecuteWorkflowRequest`. Loaded-state-addressed like the read verb: `workflow_id` selects
+which loaded workflow to write to.
 
 | Request field | Type | Default | Notes |
 |---|---|---|---|
 | `inputs` | `dict[str, dict[str, Any]]` | `{}` | `{node: {parameter: value}}` keyed by describe's `node` and `parameter`. Plain JSON values, or a value in the shape a read returns: a media entry is sent to the engine as its `path`. See [Setting a sequence](#setting-a-sequence). A request with no pair to act on is refused, not answered as a trivial success: that covers an empty `inputs` and one where every node maps to an empty parameter dict |
+| `workflow_id` | `str` | `""` | Optional while exactly one workflow is loaded, where empty means that one. Required once more than one is loaded |
 
 | `NukeSetParameterValuesResultSuccess` field | Type | Notes |
 |---|---|---|
@@ -1174,7 +1190,11 @@ terminal `NukeExecutionStateEvent`, or cancel with `NukeCancelExecutionRequest`,
 
 ### NukeCancelExecutionRequest
 
-No arguments. Cancels whatever is running.
+Cancels a loaded workflow's running execution.
+
+| Request field | Type | Default | Notes |
+|---|---|---|---|
+| `workflow_id` | `str` | `""` | Optional while exactly one workflow is loaded, where empty means that one. Required once more than one is loaded |
 
 | Behaviour | Detail |
 |---|---|
@@ -1331,12 +1351,14 @@ collapse into four notifications; `NukeHostDisconnectEvent` is library-generated
 | `node_name` | `str` | |
 | `state` | `str` | `unresolved`, `running`, `resolved`, `failed` |
 | `detail` | `str` | Error text when failed, otherwise empty |
+| `workflow_id` | `str` | Which loaded workflow this is about. Empty when the host has only ever loaded one |
 
 ```json
 {
   "node_name": "Start Flow",
   "state": "unresolved",
-  "detail": ""
+  "detail": "",
+  "workflow_id": "wf1"
 }
 ```
 
@@ -1347,6 +1369,7 @@ collapse into four notifications; `NukeHostDisconnectEvent` is library-generated
 | `node_name` | `str` | |
 | `parameter_name` | `str` | |
 | `value` | `dict` | Normalized value descriptor. Never a raw engine artifact. A value with no host form is not notified; `NukeGetParameterValuesRequest` reports it in `unavailable` |
+| `workflow_id` | `str` | Which loaded workflow this is about. Empty when the host has only ever loaded one |
 
 ```json
 {
@@ -1356,7 +1379,8 @@ collapse into four notifications; `NukeHostDisconnectEvent` is library-generated
     "value_type": "GTBool",
     "value": true,
     "engine_type": "bool"
-  }
+  },
+  "workflow_id": "wf1"
 }
 ```
 
@@ -1370,12 +1394,14 @@ editor cancels it (see below).
 | `state` | `str` | `succeeded`, `failed`, or `cancelled`. A successful execute reply is what reports a run as begun |
 | `terminal_node` | `str` | Node control flow ended on. Diagnostic, often not a declared output node. Empty when the flow never resolved |
 | `detail` | `str` | Human-readable reason. For `failed`, the engine's error, or which node the run stopped at before reaching a declared output node |
+| `workflow_id` | `str` | Which loaded workflow this run belongs to. Empty when the host has only ever loaded one |
 
 ```json
 {
   "state": "succeeded",
   "terminal_node": "End Flow",
-  "detail": "Workflow finished."
+  "detail": "Workflow finished.",
+  "workflow_id": "wf1"
 }
 ```
 
@@ -1409,10 +1435,12 @@ Node lists for progress tracking.
 | Field | Type | Notes |
 |---|---|---|
 | `involved_nodes` | `list[str]` | Nodes declared by an executing flow |
+| `workflow_id` | `str` | Which loaded workflow this is about. Empty when the host has only ever loaded one |
 
 ```json
 {
-  "involved_nodes": ["Start Flow", "Blur", "End Flow"]
+  "involved_nodes": ["Start Flow", "Blur", "End Flow"],
+  "workflow_id": "wf1"
 }
 ```
 
@@ -1587,6 +1615,13 @@ Read from the engine's `websocket_direct` implementation, as noted under
 
 `PROTOCOL_VERSION` is a single integer, not semver. The bump rules below take effect once a
 plugin ships and the contract snapshot is recorded. Until then, version 1 may still change.
+
+**Version 2** adds multi-workflow support: `NukeLoadWorkflowRequest` is additive instead of
+replacing what is loaded, and `workflow_id` on the execution and parameter-value verbs selects
+among several loaded workflows instead of only guarding against the one. Send
+`client_protocol_versions` at connect to see which versions the engine supports
+(`supported_protocol_versions` on the reply); a host that never sends `workflow_id` and never
+loads more than one workflow sees no behavior change under either version.
 
 | Change | Version bump | Effect on a host |
 |---|---|---|

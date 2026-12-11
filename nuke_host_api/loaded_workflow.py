@@ -1,4 +1,10 @@
-"""The workflow the host's last load named, the only one host verbs act on while the engine has others open."""
+"""The workflows the host's loads named, the only ones host verbs act on while the engine has others open.
+
+A host may load more than one workflow. Most functions here take an optional ``selector`` — a
+registry name or open id — naming which loaded workflow to act on. Omitted, it means "the one
+loaded workflow": fine when there is exactly one, and an ``AmbiguousWorkflowError`` when there is
+more than one and the caller must name one with ``workflow_id`` on the request.
+"""
 
 from __future__ import annotations
 
@@ -26,38 +32,72 @@ class LoadedWorkflow:
     opened_by_host: bool
 
 
-_LOADED: LoadedWorkflow | None = None
+class AmbiguousWorkflowError(Exception):
+    """More than one workflow is loaded and the caller named none."""
+
+
+# Keyed by open_id, since that is what identifies one loaded copy even when two loads share a name.
+_LOADED: dict[str, LoadedWorkflow] = {}
 
 
 def record(open_id: str, name: str, *, opened_by_host: bool) -> None:
-    global _LOADED  # noqa: PLW0603
-    _LOADED = LoadedWorkflow(open_id=open_id, name=name, opened_by_host=opened_by_host)
+    _LOADED[open_id] = LoadedWorkflow(open_id=open_id, name=name, opened_by_host=opened_by_host)
 
 
-def forget() -> None:
-    global _LOADED  # noqa: PLW0603
-    _LOADED = None
+def forget(open_id: str) -> None:
+    _LOADED.pop(open_id, None)
 
 
-def current() -> LoadedWorkflow | None:
-    """The host's workflow, or None when it loaded none or the workflow was closed elsewhere."""
-    if _LOADED is None or engine.open_workflow(_LOADED.open_id) is None:
-        return None
-    return _LOADED
+def forget_all() -> None:
+    _LOADED.clear()
 
 
-def workflow_id() -> str:
-    """The host's workflow by registry name, else empty."""
-    loaded = current()
+def all_loaded() -> list[LoadedWorkflow]:
+    """Every workflow the host has loaded that is still open elsewhere, dropping ones closed out from under it."""
+    return [loaded for loaded in _LOADED.values() if engine.open_workflow(loaded.open_id) is not None]
+
+
+def _find(selector: str) -> LoadedWorkflow | None:
+    """A selector may name either the open id or the registry name a load returned."""
+    for loaded in all_loaded():
+        if loaded.open_id == selector or loaded.name == selector:
+            return loaded
+    return None
+
+
+def resolve(selector: str = "") -> LoadedWorkflow | None:
+    """The workflow ``selector`` names, or, with none given, the one loaded workflow.
+
+    Raises ``AmbiguousWorkflowError`` when no selector was given and more than one workflow is
+    loaded. Returns None when the selector (or the lone loaded workflow) was closed elsewhere, or
+    when the host loaded none at all.
+    """
+    if selector:
+        return _find(selector)
+    loaded = all_loaded()
+    if len(loaded) > 1:
+        msg = "more than one workflow is loaded; name one with workflow_id."
+        raise AmbiguousWorkflowError(msg)
+    return loaded[0] if loaded else None
+
+
+def current(selector: str = "") -> LoadedWorkflow | None:
+    """The named (or the one) loaded workflow. See ``resolve`` for ``selector`` semantics."""
+    return resolve(selector)
+
+
+def workflow_id(selector: str = "") -> str:
+    """The named (or the one) loaded workflow's registry name, else empty."""
+    loaded = current(selector)
     if loaded is None:
         return ""
     return loaded.name
 
 
 @contextmanager
-def bound() -> Iterator[None]:
-    """Name the host's workflow on every request in the block. With none loaded, name none."""
-    runtime = _runtime()
+def bound(selector: str = "") -> Iterator[None]:
+    """Name the selected (or the one) loaded workflow on every request in the block. With none, name none."""
+    runtime = _runtime(selector)
     if runtime is None:
         yield
         return
@@ -65,44 +105,53 @@ def bound() -> Iterator[None]:
         yield
 
 
-async def flow_name() -> str | None:
-    """The host's workflow's top-level flow, or None when the host loaded none."""
-    if _runtime() is None:
+async def flow_name(selector: str = "") -> str | None:
+    """The selected (or the one) loaded workflow's top-level flow, or None when there isn't one."""
+    if _runtime(selector) is None:
         return None
-    with bound():
+    with bound(selector):
         return await engine.top_level_flow_name()
 
 
-async def declared_shape() -> dict:
+async def declared_shape(selector: str = "") -> dict:
     """Read from the graph, not the registry's last-saved shape, so unsaved edits count; empty with none loaded or no Start or End node."""
-    loaded = current()
+    loaded = current(selector)
     if loaded is None:
         return {}
-    with bound():
+    with bound(selector):
         attempt = await engine.workflow_shape(loaded.name)
     if attempt.value is None:
         return {}
     return attempt.value.workflow_shape.model_dump()
 
 
-async def running() -> bool:
-    """Whether the host's workflow is running. False when the host loaded none."""
-    if _runtime() is None:
+async def running(selector: str = "") -> bool:
+    """Whether the selected (or the one) loaded workflow is running. False when there isn't one."""
+    if _runtime(selector) is None:
         return False
-    with bound():
+    with bound(selector):
         return await engine.is_running()
 
 
 def emitted_elsewhere() -> bool:
-    """True when the emitting work is bound to an open workflow other than the host's."""
+    """True when the emitting work is bound to an open workflow that is none of the host's loaded ones."""
     emitter = getattr(bound_workflow.get(), "workflow_id", None)
     if emitter is None:
         return False
-    loaded = current()
-    return loaded is None or emitter != loaded.open_id
+    return emitter not in _LOADED
 
 
-def _runtime() -> WorkflowRuntime | None:
-    if _LOADED is None:
+def _runtime(selector: str = "") -> WorkflowRuntime | None:
+    """Binding is best-effort: an ambiguous, unnamed selector binds nothing rather than raising.
+
+    A handler that cares about the ambiguous case calls ``resolve``/``current`` itself with the
+    same selector to build its own failure message; the generic binding step in ``dispatch.verb``
+    must not crash just because more than one workflow happens to be loaded.
+    """
+    try:
+        loaded = current(selector)
+    except AmbiguousWorkflowError:
         return None
-    return engine.open_workflow(_LOADED.open_id)
+    if loaded is None:
+        return None
+    return engine.open_workflow(loaded.open_id)

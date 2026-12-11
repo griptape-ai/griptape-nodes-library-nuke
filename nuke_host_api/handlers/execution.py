@@ -18,25 +18,56 @@ from nuke_host_api.events import (
     NukeGetExecutionStateResultFailure,
     NukeGetExecutionStateResultSuccess,
 )
+from nuke_host_api.loaded_workflow import AmbiguousWorkflowError
+
+
+def _ambiguous_because() -> str:
+    return "more than one workflow is loaded; name one with workflow_id."
+
+
+def _not_loaded_because(workflow_id: str) -> str:
+    others = loaded_workflow.all_loaded()
+    if workflow_id and others:
+        named = " or ".join(f"'{loaded.name}'" for loaded in others)
+        return f"the engine has {named} loaded, not '{workflow_id}'. Load it with NukeLoadWorkflowRequest first."
+    return "no workflow is loaded, so there is nothing to run. Load one with NukeLoadWorkflowRequest."
 
 
 @verb(NukeExecuteWorkflowRequest)
 async def handle_execute_workflow(
     request: NukeExecuteWorkflowRequest,
 ) -> NukeExecuteWorkflowResultSuccess | NukeExecuteWorkflowResultFailure:
-    """Refuse concurrent runs because engine events carry no execution ID."""
-    with flow_run.reserve() as reserved:
-        if reserved and not await loaded_workflow.running():
-            return await _start_loaded_workflow(request)
+    """Refuse a second concurrent run of the same workflow because engine events carry no execution ID."""
+    try:
+        loaded = loaded_workflow.resolve(request.workflow_id)
+    except AmbiguousWorkflowError:
+        return failure(
+            NukeExecuteWorkflowResultFailure,
+            attempted=_attempted(request),
+            because=_ambiguous_because(),
+            error=ValueError,
+            workflow_id=request.workflow_id,
+        )
+    if loaded is None:
+        return failure(
+            NukeExecuteWorkflowResultFailure,
+            attempted=_attempted(request),
+            because=_not_loaded_because(request.workflow_id),
+            workflow_id=request.workflow_id,
+        )
+
+    with flow_run.reserve(loaded.open_id) as reserved:
+        if reserved and not await loaded_workflow.running(loaded.open_id):
+            return await _start_loaded_workflow(request, loaded)
 
     return failure(
         NukeExecuteWorkflowResultFailure,
         attempted=_attempted(request),
         because=(
-            "the engine is already executing or loading a workflow. Wait for it to "
+            f"'{loaded.name}' is already executing or loading. Wait for it to "
             "finish, or cancel a run with NukeCancelExecutionRequest, then retry."
         ),
-        workflow_id=request.workflow_id,
+        workflow_id=loaded.name,
     )
 
 
@@ -45,32 +76,12 @@ def _attempted(request: NukeExecuteWorkflowRequest) -> str:
 
 
 async def _start_loaded_workflow(
-    request: NukeExecuteWorkflowRequest,
+    request: NukeExecuteWorkflowRequest, loaded: loaded_workflow.LoadedWorkflow
 ) -> NukeExecuteWorkflowResultSuccess | NukeExecuteWorkflowResultFailure:
     attempted = _attempted(request)
+    loaded_id = loaded.name
 
-    loaded_id = loaded_workflow.workflow_id()
-    if not loaded_id:
-        return failure(
-            NukeExecuteWorkflowResultFailure,
-            attempted=attempted,
-            because="no workflow is loaded, so there is nothing to run. Load one with NukeLoadWorkflowRequest.",
-            workflow_id=request.workflow_id,
-        )
-
-    # A workflow ID is a guard, not an implicit load request.
-    if request.workflow_id and request.workflow_id != loaded_id:
-        return failure(
-            NukeExecuteWorkflowResultFailure,
-            attempted=attempted,
-            because=(
-                f"the engine has '{loaded_id}' loaded, not '{request.workflow_id}'. "
-                f"Load it with NukeLoadWorkflowRequest first, then execute."
-            ),
-            workflow_id=request.workflow_id,
-        )
-
-    declared_shape = await loaded_workflow.declared_shape()
+    declared_shape = await loaded_workflow.declared_shape(loaded.open_id)
     declared = shape.input_parameter_types(declared_shape)
 
     # Shapeless graphs remain executable when no inputs need validation.
@@ -88,7 +99,7 @@ async def _start_loaded_workflow(
                 workflow_id=loaded_id,
             )
 
-    flow_name = await loaded_workflow.flow_name()
+    flow_name = await loaded_workflow.flow_name(loaded.open_id)
     if flow_name is None:
         return failure(
             NukeExecuteWorkflowResultFailure,
@@ -116,7 +127,7 @@ async def _start_loaded_workflow(
                 rejected_inputs=rejected,
             )
 
-    flow_run.start(flow_name, loaded_id, shape.end_node_names(declared_shape))
+    flow_run.start(flow_name, loaded.open_id, loaded_id, shape.end_node_names(declared_shape))
 
     return NukeExecuteWorkflowResultSuccess(
         workflow_id=loaded_id,
@@ -128,17 +139,30 @@ async def _start_loaded_workflow(
 
 @verb(NukeGetExecutionStateRequest)
 async def handle_get_execution_state(
-    request: NukeGetExecutionStateRequest,  # noqa: ARG001
+    request: NukeGetExecutionStateRequest,
 ) -> NukeGetExecutionStateResultSuccess | NukeGetExecutionStateResultFailure:
     """Read live flow state so reconnects do not depend on missed notifications."""
     attempted = "to read the engine's execution state"
 
-    flow_name = await loaded_workflow.flow_name()
-    if flow_name is None:
+    try:
+        loaded = loaded_workflow.resolve(request.workflow_id)
+    except AmbiguousWorkflowError:
+        return failure(
+            NukeGetExecutionStateResultFailure, attempted=attempted, because=_ambiguous_because(), error=ValueError
+        )
+    if loaded is None:
         return failure(
             NukeGetExecutionStateResultFailure,
             attempted=attempted,
             because="no workflow is loaded, so there is no flow to report on. Load one with NukeLoadWorkflowRequest.",
+        )
+
+    flow_name = await loaded_workflow.flow_name(loaded.open_id)
+    if flow_name is None:
+        return failure(
+            NukeGetExecutionStateResultFailure,
+            attempted=attempted,
+            because="the loaded workflow has no top-level flow to report on.",
         )
 
     state = await engine.flow_state(flow_name)
@@ -152,16 +176,15 @@ async def handle_get_execution_state(
     active = list(state.value.resolving_nodes)
     involved = list(state.value.involved_nodes)
     # A reserved or detached start is running before the engine reports a node.
-    running = flow_run.pending() or engine.flow_is_running(state.value)
+    running = flow_run.pending(loaded.open_id) or engine.flow_is_running(state.value)
 
-    workflow_id = loaded_workflow.workflow_id()
-    last = run_outcome.last(workflow_id)
+    last = run_outcome.last(loaded.open_id, loaded.name)
 
     return NukeGetExecutionStateResultSuccess(
         running=running,
         active_nodes=active,
         involved_nodes=involved,
-        workflow_id=workflow_id,
+        workflow_id=loaded.name,
         last_outcome=last.state if last else "",
         last_outcome_detail=last.detail if last else "",
         result_details=f"Engine is {'running' if running else 'idle'} with {len(involved)} node(s) involved.",
@@ -170,20 +193,33 @@ async def handle_get_execution_state(
 
 @verb(NukeCancelExecutionRequest)
 async def handle_cancel_execution(
-    request: NukeCancelExecutionRequest,  # noqa: ARG001
+    request: NukeCancelExecutionRequest,
 ) -> NukeCancelExecutionResultSuccess | NukeCancelExecutionResultFailure:
-    """Cancel the only running execution because the engine exposes no execution ID."""
+    """Cancel one loaded workflow's running execution because the engine exposes no execution ID."""
     attempted = "to cancel the running workflow"
 
-    flow_name = await loaded_workflow.flow_name()
-    if flow_name is None:
+    try:
+        loaded = loaded_workflow.resolve(request.workflow_id)
+    except AmbiguousWorkflowError:
+        return failure(
+            NukeCancelExecutionResultFailure, attempted=attempted, because=_ambiguous_because(), error=ValueError
+        )
+    if loaded is None:
         return failure(
             NukeCancelExecutionResultFailure,
             attempted=attempted,
             because="no workflow is loaded, so there is nothing to cancel.",
         )
 
-    cancelled = await flow_run.cancel(flow_name)
+    flow_name = await loaded_workflow.flow_name(loaded.open_id)
+    if flow_name is None:
+        return failure(
+            NukeCancelExecutionResultFailure,
+            attempted=attempted,
+            because="the loaded workflow has no flow to cancel.",
+        )
+
+    cancelled = await flow_run.cancel(flow_name, loaded.open_id)
     if cancelled.value is None:
         return failure(
             NukeCancelExecutionResultFailure,

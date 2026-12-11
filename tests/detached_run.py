@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+
 from nuke_host_api import flow_run
 
 
 async def settled() -> None:
-    """Await the run execute detached, so assertions see its outcome."""
-    if flow_run._RUN is not None:
-        await flow_run._RUN
+    """Await every workflow's run execute detached, so assertions see its outcome."""
+    tasks = list(flow_run._RUN.values())
+    if tasks:
+        await asyncio.gather(*tasks)
