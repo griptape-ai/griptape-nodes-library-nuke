@@ -187,6 +187,9 @@ class FakeEngine:
                     workflow_file_path=None,
                     is_saved=True,
                     has_active_flow=True,
+                    description=None,
+                    image=None,
+                    is_template=False,
                 )
                 return OpenWorkflowResultSuccess(open_workflow=info, already_open=already_open, result_details="opened")
             # The live graph of every open workflow declares SHAPE unless a test says otherwise.
@@ -279,7 +282,7 @@ def execute_responses(overrides: dict[type, Any] | None = None) -> dict[type, An
         ListAllWorkflowsRequest: ListAllWorkflowsResultSuccess(workflows=WORKFLOW_TABLE, result_details="ok"),
         GetFlowStateRequest: IDLE_FLOW,
         SetParameterValueRequest: lambda req: SetParameterValueResultSuccess(
-            finalized_value=req.value, data_type="str", result_details="set"
+            finalized_value=req.value, data_type="str", result_details="set", altered_workflow_state=True
         ),
         GetTopLevelFlowRequest: GetTopLevelFlowResultSuccess(flow_name="main", result_details="ok"),
         StartFlowRequest: StartFlowResultSuccess(result_details="started"),

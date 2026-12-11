@@ -1,7 +1,9 @@
 ---
 description: Marks the start of a workflow that you will publish as a Nuke gizmo.
-when_to_use: "Use it as the first node of a workflow you plan to publish with Publish to Nuke Gizmo. Do not use it for workflows that stay in Griptape Nodes."
+when_to_use: "Deprecated: for a new workflow you plan to publish with Publish to Nuke Gizmo, use the standard Start Flow node instead. Keep it only in existing workflows that already use it."
 ---
+
+**Deprecated.** Use Start Flow instead. Publish to Nuke Gizmo works with the standard Start Flow and End Flow nodes. Workflows that use this node still open and publish. If the workflow was published before, publish it once more before replacing this node, so the Nuke Configuration node that publish adds keeps the install folder and version. See [Publishing a workflow as a gizmo](../guides/publishing-a-gizmo.md).
 
 Nuke Start Flow marks the first node of a workflow that you want to use from inside Nuke. A workflow is a set of connected nodes in Griptape Nodes. When you publish it with **Publish to Nuke Gizmo**, the workflow becomes a gizmo, which is a custom node you add to the node graph in Nuke. The parameters you add to this node become the gizmo's controls. See [Publishing a workflow as a gizmo](../guides/publishing-a-gizmo.md).
 
@@ -9,7 +11,7 @@ Nuke Start Flow marks the first node of a workflow that you want to use from ins
 
 You have built a workflow that should become a gizmo you can drop into a Nuke script. Start it with this node.
 
-The publish step stops with the message "No NukeStartFlow node found in the workflow." if the workflow has no Nuke Start Flow node.
+The publish step stops with the message "This workflow has no Start Flow node. Add one to define the gizmo's knobs." if the workflow has no Start Flow node.
 
 ## What it needs
 

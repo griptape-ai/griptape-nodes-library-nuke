@@ -1,7 +1,9 @@
 ---
 description: Marks the end of a workflow that you will publish as a Nuke gizmo, and collects the workflow's results.
-when_to_use: "Use it as the last node of a workflow you plan to publish with Publish to Nuke Gizmo. Do not use it for workflows that stay in Griptape Nodes."
+when_to_use: "Deprecated: for a new workflow you plan to publish with Publish to Nuke Gizmo, use the standard End Flow node instead. Keep it only in existing workflows that already use it."
 ---
+
+**Deprecated.** Use End Flow instead. Publish to Nuke Gizmo works with the standard Start Flow and End Flow nodes. Workflows that use this node still open and publish.
 
 Nuke End Flow marks the last node of a workflow that you want to use from inside Nuke. A workflow is a set of connected nodes in Griptape Nodes. When you publish it with **Publish to Nuke Gizmo**, the workflow becomes a gizmo, which is a custom node you add to the node graph in Nuke. The parameters you add to this node become the results the gizmo shows after it runs. See [Publishing a workflow as a gizmo](../guides/publishing-a-gizmo.md).
 

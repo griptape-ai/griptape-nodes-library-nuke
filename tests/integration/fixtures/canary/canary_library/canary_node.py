@@ -44,6 +44,7 @@ CANARY_DIRECTORY_MACROS = {
     "previews_dir": "{griptape-nodes-previews}",
     "metadata_dir": "{griptape-nodes-metadata}",
     "thumbnails_dir": "{griptape-nodes-thumbnails}",
+    "provenance_dir": "{griptape-nodes-provenance}",
 }
 
 
@@ -197,6 +198,15 @@ class CanaryNode(DataNode):
         )
         self.add_parameter(
             Parameter(
+                name="situation_save_artifact_provenance",
+                tooltip="",
+                type="str",
+                default_value="",
+                allowed_modes={ParameterMode.OUTPUT, ParameterMode.PROPERTY},
+            )
+        )
+        self.add_parameter(
+            Parameter(
                 name="situation_save_workflow",
                 tooltip="",
                 type="str",
@@ -329,6 +339,12 @@ class CanaryNode(DataNode):
         ).resolve()
         self.parameter_output_values["situation_save_griptape_nodes_metadata"] = ProjectFileDestination.from_situation(
             CANARY_SITUATION_FILE, situation="save_griptape_nodes_metadata", source_file_name=CANARY_SITUATION_FILE
+        ).resolve()
+        self.parameter_output_values["situation_save_artifact_provenance"] = ProjectFileDestination.from_situation(
+            CANARY_SITUATION_FILE,
+            situation="save_artifact_provenance",
+            source_file_name=CANARY_SITUATION_FILE,
+            provenance_record_id="canary_record",
         ).resolve()
         self.parameter_output_values["situation_save_workflow"] = ProjectFileDestination.from_situation(
             CANARY_SITUATION_FILE, situation="save_workflow"

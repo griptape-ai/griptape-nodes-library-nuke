@@ -66,6 +66,9 @@ class TestLoad:
                 workflow_file_path=None,
                 is_saved=False,
                 has_active_flow=True,
+                description=None,
+                image=None,
+                is_template=False,
             )
             return OpenWorkflowResultSuccess(open_workflow=info, already_open=False, result_details="opened")
 

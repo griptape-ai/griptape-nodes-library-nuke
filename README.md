@@ -5,8 +5,9 @@ A Griptape Nodes library for building workflows that run inside [Foundry Nuke](h
 ## Features
 
 - **Nuke flow-control nodes** under the `Foundry Nuke` category:
-  - `NukeStartFlow` – entry point for a Nuke-targeted workflow.
-  - `NukeEndFlow` – terminal node; exposes `was_successful` and `result_details`.
+  - `NukeStartFlow` – deprecated; publish with the standard `Start Flow` instead.
+  - `NukeEndFlow` – deprecated; publish with the standard `End Flow` instead.
+  - `NukeConfiguration` – added by the first publish; remembers the install path and version.
 - **NukeScriptNode** – runs a `.nk` script headlessly via `nuke -t`, surfaces annotated Read/Write nodes as typed input/output ports on the canvas, and supports per-knob value overrides. Inputs accept images, video, and raw file paths; outputs can be images, image sequences, video, or 3D geometry.
 - **Griptape Annotator** – a dockable panel that runs inside the Nuke GUI for tagging I/O nodes and promoting knobs to the Griptape interface.
 - **Gizmo publisher** (`publish_gizmo/`): packages a workflow into a versioned `.gizmo` alongside a runner script and installs it into a Nuke plugin directory (default: `~/.nuke`).
@@ -133,7 +134,7 @@ Add `FOUNDRY_LICENSE` in **Settings > API Keys & Secrets**. The library passes i
 
 ## Publishing a Workflow as a Nuke Gizmo
 
-1. Build a workflow whose top-level flow starts with a `NukeStartFlow` node and ends with a `NukeEndFlow` node.
+1. Build a workflow whose top-level flow starts with a `Start Flow` node and ends with an `End Flow` node. Workflows built with the deprecated `NukeStartFlow` / `NukeEndFlow` still publish.
 2. Trigger *Publish Workflow*. In the dialog, pick:
    - A **gizmo install path** – either `~/.nuke`, a path from `NUKE_PATH`, or a custom path.
    - An **update mode** to pick between creating a new version and overwriting the current one.
@@ -166,7 +167,7 @@ Add `FOUNDRY_LICENSE` in **Settings > API Keys & Secrets**. The library passes i
 
 ## Repository Layout
 
-- [nuke_nodes/](nuke_nodes/) – `NukeStartFlow`, `NukeEndFlow`, `NukeScriptNode`, and the advanced library entry point that registers the publish handler.
+- [nuke_nodes/](nuke_nodes/) – `NukeStartFlow`, `NukeEndFlow` (both deprecated), `NukeConfiguration`, `NukeScriptNode`, and the advanced library entry point that registers the publish handler.
 - [execution/](execution/) – subprocess launch layer: `DirectSubprocessProvider`, `NukeInstallation`, installation discovery.
 - [script_parser/](script_parser/) – pure-Python `.nk` parser and `.gt.json` sidecar reader/writer (no Nuke dependency).
 - [nuke_runner/](nuke_runner/) – headless runner scripts executed inside `nuke -t` (stdlib only).

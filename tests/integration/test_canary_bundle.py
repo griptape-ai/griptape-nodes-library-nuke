@@ -53,6 +53,7 @@ _SCRIPT_ANCHORED_DIRECTORY_MACROS = {
     "griptape-nodes-previews": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/previews",
     "griptape-nodes-metadata": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/metadata",
     "griptape-nodes-thumbnails": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/thumbnails",
+    "griptape-nodes-provenance": "{GTN_NUKE_GIZMO_SCRIPT_DIR}/.griptape/provenance",
 }
 
 # Directory name -> the CanaryNode output parameter reporting where it resolved to. Each of these
@@ -65,6 +66,7 @@ _DIRECTORY_OUTPUT_PARAMETERS = {
     "griptape-nodes-previews": "previews_dir",
     "griptape-nodes-metadata": "metadata_dir",
     "griptape-nodes-thumbnails": "thumbnails_dir",
+    "griptape-nodes-provenance": "provenance_dir",
 }
 
 # The one macro directory the publisher anchors INSIDE the bundle, likely to contain
@@ -191,6 +193,10 @@ def test_default_macro_paths_resolution(
     assert Path(payload["situation_save_workflow_thumbnail"]) == griptape_dir / "thumbnails" / "canary_file.txt", (
         diagnostic
     )
+    assert (
+        Path(payload["situation_save_artifact_provenance"])
+        == griptape_dir / "provenance" / "by-path" / "canary_file.txt" / "canary_record.yaml"
+    ), diagnostic
     assert Path(payload["situation_save_file"]) == griptape_dir / "canary_file.txt", diagnostic
     assert Path(payload["situation_save_workflow"]) == griptape_dir / "canary_file.txt", diagnostic
     assert Path(payload["situation_create_versioned_workflow"]) == griptape_dir / "canary_file.txt", diagnostic
