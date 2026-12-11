@@ -184,6 +184,33 @@ class TestMultiWorkflowLoad:
         assert _closes(engine) == []
 
 
+class TestOneCopyPerName:
+    """A request names a workflow by registry name, which picks out one copy only because a host holds one."""
+
+    async def test_loading_a_template_again_reloads_it_instead_of_opening_a_second_copy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = _engine(monkeypatch)
+        connect_multi_workflow_host()
+        await _load_both()
+
+        await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
+
+        assert [entry.name for entry in loaded_workflow.all_loaded()].count("wf1") == 1
+        assert _closes(engine) == ["wf1-open"]
+
+    async def test_a_request_cannot_name_a_workflow_by_its_open_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The open id is the engine's, never sent to a host, so matching it could only pick the wrong workflow."""
+        engine = _engine(monkeypatch)
+        connect_multi_workflow_host()
+        await _load_both()
+
+        result = await handle_execute_workflow(NukeExecuteWorkflowRequest(workflow_id="wf1-open"))
+
+        assert isinstance(result, NukeExecuteWorkflowResultFailure)
+        assert engine.named_for(StartFlowRequest) == []
+
+
 class TestMultiWorkflowVerbs:
     @pytest.mark.parametrize(
         ("handler", "request_payload"),

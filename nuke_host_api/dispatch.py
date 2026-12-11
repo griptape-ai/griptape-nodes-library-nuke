@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 from griptape_nodes.retained_mode.events.base_events import (
@@ -42,8 +43,12 @@ def verb[R: RequestPayload](
                 raise TypeError(msg)
             if not bind_loaded_workflow:
                 return await handler(request)
-            selector = getattr(request, "workflow_id", "") or ""
-            with loaded_workflow.bound(selector):
+            try:
+                named = loaded_workflow.resolve(getattr(request, "workflow_id", "") or "")
+            except loaded_workflow.AmbiguousWorkflowError:
+                # The handler refuses it, naming the problem; binding nothing keeps that its job.
+                named = None
+            with loaded_workflow.bound(named.open_id) if named is not None else nullcontext():
                 return await handler(request)
 
         return guarded
