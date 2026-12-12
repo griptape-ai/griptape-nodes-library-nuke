@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from nuke_host_api import execution_bridge, flow_run, loaded_workflow, notify, run_outcome
+from nuke_host_api import execution_bridge, flow_run, host_claim, loaded_workflow, notify, run_outcome
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -27,11 +27,13 @@ if TYPE_CHECKING:
 @pytest.fixture(autouse=True)
 def _no_detached_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Discard detached tasks bound to a closed test loop."""
-    monkeypatch.setattr(flow_run, "_RUN", None)
-    monkeypatch.setattr(flow_run, "_RESERVED", False)
-    monkeypatch.setattr(flow_run, "_CANCELS", set())
-    monkeypatch.setattr(loaded_workflow, "_LOADED", None)
-    run_outcome.clear()
+    monkeypatch.setattr(flow_run, "_RUN", {})
+    monkeypatch.setattr(flow_run, "_RESERVED", set())
+    monkeypatch.setattr(flow_run, "_CANCELS", {})
+    monkeypatch.setattr(loaded_workflow, "_LOADED", {})
+    # No host holds the claim, so every test is a version 1 host unless it connects as another.
+    monkeypatch.setattr(host_claim, "_HELD", None)
+    run_outcome.clear_all()
 
 
 class _DroppingEventManager:

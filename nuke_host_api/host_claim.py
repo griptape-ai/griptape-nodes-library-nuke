@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from nuke_host_api.protocol import PROTOCOL_VERSION
+
 
 def canonical_name(client_name: str) -> str:
     return client_name.strip()
@@ -14,6 +16,8 @@ class HostClaim:
 
     client_name: str
     connected_at: float
+    # Requests carry no sender, so the holder's negotiated version stands for every request.
+    protocol_version: int = PROTOCOL_VERSION
 
 
 @dataclass(frozen=True)
@@ -33,7 +37,12 @@ def held() -> HostClaim | None:
     return _HELD
 
 
-def claim(client_name: str, *, force: bool = False) -> ClaimAttempt:
+def negotiated_version() -> int:
+    """The version the holder negotiated, or ``PROTOCOL_VERSION`` when no host holds the claim."""
+    return _HELD.protocol_version if _HELD is not None else PROTOCOL_VERSION
+
+
+def claim(client_name: str, *, force: bool = False, protocol_version: int = PROTOCOL_VERSION) -> ClaimAttempt:
     global _HELD  # noqa: PLW0603
 
     name = canonical_name(client_name)
@@ -44,7 +53,7 @@ def claim(client_name: str, *, force: bool = False) -> ClaimAttempt:
         return ClaimAttempt(granted=False, holder=current)
 
     displaced = "" if current is None or same_host else current.client_name
-    _HELD = HostClaim(client_name=name, connected_at=time.time())
+    _HELD = HostClaim(client_name=name, connected_at=time.time(), protocol_version=protocol_version)
     return ClaimAttempt(granted=True, holder=_HELD, displaced=displaced)
 
 

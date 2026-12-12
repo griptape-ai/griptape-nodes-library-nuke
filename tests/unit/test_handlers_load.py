@@ -66,20 +66,21 @@ class TestLoadWorkflow:
 
     async def test_a_load_forgets_the_previous_graphs_verdict(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Reloading the same id still discards the graph the verdict described."""
-        run_outcome.conclude("wf1 broke", "wf1")
+        run_outcome.conclude("wf1-open", "wf1 broke", "wf1")
         use_engine(monkeypatch, load_responses())
 
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
-        assert run_outcome.last("wf1") is None
+        assert run_outcome.last("wf1-open", "wf1") is None
 
     async def test_an_execute_cannot_start_while_a_load_is_in_flight(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        use_engine(monkeypatch, load_responses())
+        """The workflow a load replaces is reserved for the whole load, so an execute of it is refused."""
+        use_engine(monkeypatch, load_responses(), loaded="wf0")
         held: list[bool] = []
         lookup = engine.lookup_workflow
 
         async def spy(workflow_id: str) -> engine.WorkflowLookup:
-            with flow_run.reserve() as reserved:
+            with flow_run.reserve("wf0-open") as reserved:
                 held.append(not reserved)
             return await lookup(workflow_id)
 
@@ -88,7 +89,7 @@ class TestLoadWorkflow:
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
         assert held == [True]
-        assert flow_run.pending() is False
+        assert flow_run.pending("wf0-open") is False
 
     async def test_declared_parameters_match_what_describe_publishes(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A host must not have to call describe as well, nor learn a second descriptor shape."""

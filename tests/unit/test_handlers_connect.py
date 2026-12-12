@@ -285,9 +285,11 @@ async def test_a_refusal_reports_the_workflow_the_engine_is_running(monkeypatch:
     assert "A workflow (wf1) is running now." in str(result.result_details)
 
 
-async def test_a_refusal_reports_a_run_the_engine_has_not_started_yet() -> None:
+async def test_a_refusal_reports_a_run_the_engine_has_not_started_yet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An execute's preflight holds a reservation before the engine reports anything running."""
+    use_engine(monkeypatch, loaded="wf1")
     host_claim.claim("Nuke shot_040", force=False)
-    with flow_run.reserve():
+    with flow_run.reserve("wf1-open"):
         result = await handle_connect(NukeConnectRequest(client_name="Nuke shot_112"))
     assert isinstance(result, NukeConnectResultFailure)
     assert result.running is True

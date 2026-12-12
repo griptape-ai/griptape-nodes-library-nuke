@@ -20,17 +20,19 @@ nuke_host_api/
     values.py                        bulk parameter-value reads and writes, addressed to the loaded workflow
     projects.py                      list, current, switch, describe a project
   engine.py                        engine request narrowing and shared queries
-  flow_run.py                      detached flow lifecycle and run slot
+  flow_run.py                      detached flow lifecycle and one run slot per loaded workflow
   shape.py                         workflow_shape -> host-visible parameters
   parameter_values.py              reading a loaded workflow's values, shared by load and values
   dispatch.py                      handler calling convention: request guard, failure wording
   library_version.py               the shipped version, read from the manifest
   execution_bridge.py              engine execution events -> host notifications
-  host_claim.py                    which host this engine reports itself driven by
+  host_claim.py                    which host this engine reports itself driven by, and its version
   notify.py                        the one path that publishes a notification to a host
   value_types.py                   value normalizer
 tests/unit/
   test_protocol.py                 verb/notification names resolve to real payload classes
+  test_contract_snapshot.py        version 1's recorded surface stays a subset of the current one
+  test_multi_workflow.py           version 2 loads, ambiguity, concurrent runs; version 1 switching
   test_value_types.py              value mapping table and descriptor shape
   test_macros.py                   macro resolution, patterns, unresolved tokens
   test_shape.py                    shape parsing, parameter narrowing, runnability
@@ -491,8 +493,10 @@ Rules:
 
 `PROTOCOL_VERSION` is one integer, bumped only by a breaking change.
 
-These rules take effect with the [contract snapshot](#contract-snapshot). Before it is
-recorded, version 1 changes in place.
+These rules are in force: version 1's [contract snapshot](#contract-snapshot) is recorded.
+Version 2 changes what a load replaces, a change of meaning, so it is a new version rather than an
+edit to version 1. The negotiated version is kept on the host claim, and `handlers/load.py` is the
+one place that reads it.
 
 Free: adding a field, mapping a new engine artifact class onto an existing host type,
 adding a verb or notification type. **Verified**: an unknown request field is ignored, so
@@ -506,7 +510,7 @@ service for years, so entries leave on a stated schedule.
 
 ### Contract snapshot
 
-The surface remains mutable until a plugin binary binds to it. Before shipping a plugin, add a snapshot that records observable names, fields, requiredness, enum members, and descriptor keys, then asserts that the frozen surface remains a subset of the current surface:
+Version 1's snapshot is `tests/unit/fixtures/host_api_contract_v1.json`, read by `tests/unit/contract_surface.py` from `main` at 2ba4b87, before version 2. It records observable names, fields, requiredness, enum members, and descriptor keys, and `tests/unit/test_contract_snapshot.py` asserts the frozen surface remains a subset of the current surface:
 
 | Change | Result |
 |---|---|

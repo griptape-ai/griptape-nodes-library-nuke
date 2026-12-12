@@ -1,4 +1,4 @@
-"""Read and write values on the loaded workflow."""
+"""Read and write values on a loaded workflow."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from nuke_host_api.events import (
     NukeSetParameterValuesResultFailure,
     NukeSetParameterValuesResultSuccess,
 )
+from nuke_host_api.loaded_workflow import AMBIGUOUS_REASON, AmbiguousWorkflowError
 from nuke_host_api.protocol import PARAMETER_SECTIONS
 
 
@@ -32,8 +33,13 @@ async def handle_get_parameter_values(
             error=ValueError,
         )
 
-    workflow_id = loaded_workflow.workflow_id()
-    if not workflow_id:
+    try:
+        loaded = loaded_workflow.resolve(request.workflow_id)
+    except AmbiguousWorkflowError:
+        return failure(
+            NukeGetParameterValuesResultFailure, attempted=attempted, because=AMBIGUOUS_REASON, error=ValueError
+        )
+    if loaded is None:
         return failure(
             NukeGetParameterValuesResultFailure,
             attempted=attempted,
@@ -41,16 +47,16 @@ async def handle_get_parameter_values(
         )
 
     inputs, outputs, unavailable = await parameter_values.read_sections(
-        await loaded_workflow.declared_shape(), sections
+        await loaded_workflow.declared_shape(loaded.open_id), sections
     )
 
     return NukeGetParameterValuesResultSuccess(
-        workflow_id=workflow_id,
+        workflow_id=loaded.name,
         requested_sections=sections,
         inputs=inputs,
         outputs=outputs,
         unavailable=unavailable,
-        result_details=f"Read {len(sections)} section(s) of parameter values for '{workflow_id}'.",
+        result_details=f"Read {len(sections)} section(s) of parameter values for '{loaded.name}'.",
     )
 
 
@@ -60,7 +66,13 @@ async def handle_set_parameter_values(
 ) -> NukeSetParameterValuesResultSuccess | NukeSetParameterValuesResultFailure:
     """Refuse writes during execution because parameter-read timing is unavailable."""
     attempted = "to set parameter values on the loaded workflow"
-    loaded_id = loaded_workflow.workflow_id()
+
+    try:
+        loaded = loaded_workflow.resolve(request.workflow_id)
+    except AmbiguousWorkflowError:
+        return failure(
+            NukeSetParameterValuesResultFailure, attempted=attempted, because=AMBIGUOUS_REASON, error=ValueError
+        )
 
     if parameter_values.carries_no_values(request.inputs):
         return failure(
@@ -68,45 +80,45 @@ async def handle_set_parameter_values(
             attempted=attempted,
             because="no values were given, so there is nothing to set.",
             error=ValueError,
-            workflow_id=loaded_id,
+            workflow_id=loaded.name if loaded is not None else request.workflow_id,
         )
 
-    if await flow_run.busy():
-        return failure(
-            NukeSetParameterValuesResultFailure,
-            attempted=attempted,
-            because=(
-                "the engine is already executing or loading a workflow, and a value set mid-run cannot be told apart from one that "
-                "arrives in time for the node that reads it or one that arrives too late. Wait for the current "
-                "run to finish, or cancel it with NukeCancelExecutionRequest, then retry."
-            ),
-            workflow_id=loaded_id,
-        )
-
-    if not loaded_id:
+    if loaded is None:
         return failure(
             NukeSetParameterValuesResultFailure,
             attempted=attempted,
             because="no workflow is loaded, so there is nothing to set values on. Load one with NukeLoadWorkflowRequest.",
         )
 
-    declared = shape.input_parameter_types(await loaded_workflow.declared_shape())
+    if await flow_run.busy(loaded.open_id):
+        return failure(
+            NukeSetParameterValuesResultFailure,
+            attempted=attempted,
+            because=(
+                f"'{loaded.name}' is already executing or loading, and a value set mid-run cannot be told apart from one that "
+                "arrives in time for the node that reads it or one that arrives too late. Wait for the current "
+                "run to finish, or cancel it with NukeCancelExecutionRequest, then retry."
+            ),
+            workflow_id=loaded.name,
+        )
 
-    refusal = parameter_values.unaddressable_inputs_reason(loaded_id, declared)
+    declared = shape.input_parameter_types(await loaded_workflow.declared_shape(loaded.open_id))
+
+    refusal = parameter_values.unaddressable_inputs_reason(loaded.name, declared)
     if refusal is not None:
         return failure(
             NukeSetParameterValuesResultFailure,
             attempted=attempted,
             because=refusal.because,
             error=refusal.error,
-            workflow_id=loaded_id,
+            workflow_id=loaded.name,
         )
 
     applied, rejected = await parameter_values.apply_inputs(request.inputs, declared)
 
     return NukeSetParameterValuesResultSuccess(
-        workflow_id=loaded_id,
+        workflow_id=loaded.name,
         applied_inputs=applied,
         rejected_inputs=rejected,
-        result_details=f"Set {len(applied)} value(s) on '{loaded_id}', rejected {len(rejected)}.",
+        result_details=f"Set {len(applied)} value(s) on '{loaded.name}', rejected {len(rejected)}.",
     )

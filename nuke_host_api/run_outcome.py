@@ -1,118 +1,144 @@
-"""Derive run verdicts from engine terminal events."""
+"""Derive run verdicts from engine terminal events, one per loaded workflow's open_id."""
 
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass, field
 
 from nuke_host_api.events import NukeExecutionStateEvent
 from nuke_host_api.protocol import ExecutionState
 
-# Bridge callbacks run on engine worker threads; the host run concludes on the loop.
+# Bridge callbacks run on engine worker threads; a host run concludes on the loop.
 _LOCK = threading.Lock()
-_host_run = False
-_node_error = ""
-_cancel_detail: str | None = None
-_terminal_node = ""
-# Reaching End Flow is what a host run promises; the engine reports success for a run whose control
-# chain just stops (griptape-nodes-engine#6210).
-_end_nodes: frozenset[str] = frozenset()
-_reached_end = False
-_last: NukeExecutionStateEvent | None = None
-_last_workflow_id = ""
 
 
-def begin_host_run(end_nodes: frozenset[str]) -> None:
+@dataclass
+class _RunState:
+    host_run: bool = False
+    node_error: str = ""
+    cancel_detail: str | None = None
+    terminal_node: str = ""
+    # Reaching End Flow is what a host run promises; the engine reports success for a run whose
+    # control chain just stops (griptape-nodes-engine#6210).
+    end_nodes: frozenset[str] = field(default_factory=frozenset)
+    reached_end: bool = False
+    last: NukeExecutionStateEvent | None = None
+    last_workflow_id: str = ""
+
+
+_STATE: dict[str, _RunState] = {}
+
+
+def _state(open_id: str) -> _RunState:
+    state = _STATE.get(open_id)
+    if state is None:
+        state = _RunState()
+        _STATE[open_id] = state
+    return state
+
+
+def begin_host_run(open_id: str, end_nodes: frozenset[str]) -> None:
     """Hold the verdict until the start request answers, and fail it unless one of ``end_nodes`` resolves."""
-    global _host_run, _end_nodes  # noqa: PLW0603
     with _LOCK:
-        _reset()
-        _host_run = True
-        _end_nodes = end_nodes
+        _reset(open_id)
+        state = _state(open_id)
+        state.host_run = True
+        state.end_nodes = end_nodes
 
 
-def host_run() -> bool:
+def host_run(open_id: str) -> bool:
     with _LOCK:
-        return _host_run
+        return _state(open_id).host_run
 
 
-def note_node_error(message: str) -> None:
-    global _node_error  # noqa: PLW0603
+def note_node_error(open_id: str, message: str) -> None:
     with _LOCK:
-        if not _node_error:
-            _node_error = message or "A node failed."
+        state = _state(open_id)
+        if not state.node_error:
+            state.node_error = message or "A node failed."
 
 
-def note_node_resolved(node_name: str) -> None:
-    global _reached_end  # noqa: PLW0603
+def note_node_resolved(open_id: str, node_name: str) -> None:
     with _LOCK:
-        if node_name in _end_nodes:
-            _reached_end = True
+        state = _state(open_id)
+        if node_name in state.end_nodes:
+            state.reached_end = True
 
 
-def on_resolved(terminal_node: str, workflow_id: str) -> NukeExecutionStateEvent | None:
-    global _terminal_node  # noqa: PLW0603
+def on_resolved(open_id: str, terminal_node: str, workflow_id: str) -> NukeExecutionStateEvent | None:
     with _LOCK:
-        _terminal_node = terminal_node
-        return None if _host_run else _conclude(None, workflow_id)
+        state = _state(open_id)
+        state.terminal_node = terminal_node
+        return None if state.host_run else _conclude(open_id, None, workflow_id)
 
 
-def on_cancelled(detail: str, workflow_id: str) -> NukeExecutionStateEvent | None:
-    global _cancel_detail  # noqa: PLW0603
+def on_cancelled(open_id: str, detail: str, workflow_id: str) -> NukeExecutionStateEvent | None:
     with _LOCK:
-        _cancel_detail = detail
-        return None if _host_run else _conclude(None, workflow_id)
+        state = _state(open_id)
+        state.cancel_detail = detail
+        return None if state.host_run else _conclude(open_id, None, workflow_id)
 
 
-def conclude(start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
+def conclude(open_id: str, start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
     with _LOCK:
-        return _conclude(start_failure, workflow_id)
+        return _conclude(open_id, start_failure, workflow_id)
 
 
-def last(workflow_id: str) -> NukeExecutionStateEvent | None:
+def last(open_id: str, workflow_id: str) -> NukeExecutionStateEvent | None:
     with _LOCK:
-        return _last if _last is not None and _last_workflow_id == workflow_id else None
+        state = _STATE.get(open_id)
+        if state is None or state.last is None or state.last_workflow_id != workflow_id:
+            return None
+        return state.last
 
 
-def clear() -> None:
-    global _last, _last_workflow_id  # noqa: PLW0603
+def clear(open_id: str) -> None:
     with _LOCK:
-        _reset()
-        _last = None
-        _last_workflow_id = ""
+        _STATE.pop(open_id, None)
 
 
-def _conclude(start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
-    global _last, _last_workflow_id  # noqa: PLW0603
+def clear_all() -> None:
+    with _LOCK:
+        _STATE.clear()
+
+
+def _conclude(open_id: str, start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
+    state = _state(open_id)
     if start_failure is not None:
-        state, detail = ExecutionState.FAILED, start_failure
-    elif _cancel_detail is not None:
-        state, detail = ExecutionState.CANCELLED, _cancel_detail
-    elif _node_error:
-        state, detail = ExecutionState.FAILED, _node_error
-    elif _end_nodes and not _reached_end:
-        state, detail = ExecutionState.FAILED, _end_not_reached_detail()
+        state_name, detail = ExecutionState.FAILED, start_failure
+    elif state.cancel_detail is not None:
+        state_name, detail = ExecutionState.CANCELLED, state.cancel_detail
+    elif state.node_error:
+        state_name, detail = ExecutionState.FAILED, state.node_error
+    elif state.end_nodes and not state.reached_end:
+        state_name, detail = ExecutionState.FAILED, _end_not_reached_detail(state)
     else:
-        state, detail = ExecutionState.SUCCEEDED, "Workflow finished."
-    _last = NukeExecutionStateEvent(state=state, terminal_node=_terminal_node, detail=detail)
-    _last_workflow_id = workflow_id
-    _reset()
-    return _last
+        state_name, detail = ExecutionState.SUCCEEDED, "Workflow finished."
+    verdict = NukeExecutionStateEvent(
+        state=state_name, terminal_node=state.terminal_node, detail=detail, workflow_id=workflow_id
+    )
+    _reset(open_id)
+    state = _state(open_id)
+    state.last = verdict
+    state.last_workflow_id = workflow_id
+    return verdict
 
 
-def _end_not_reached_detail() -> str:
-    end_nodes = " or ".join(f"'{name}'" for name in sorted(_end_nodes))
-    if _terminal_node:
-        stopped = f"The run stopped at '{_terminal_node}'"
+def _end_not_reached_detail(state: _RunState) -> str:
+    end_nodes = " or ".join(f"'{name}'" for name in sorted(state.end_nodes))
+    if state.terminal_node:
+        stopped = f"The run stopped at '{state.terminal_node}'"
     else:
         stopped = "The run stopped"
     return f"{stopped} before {end_nodes} ran, so the workflow produced no outputs."
 
 
-def _reset() -> None:
-    global _host_run, _node_error, _cancel_detail, _terminal_node, _end_nodes, _reached_end  # noqa: PLW0603
-    _host_run = False
-    _node_error = ""
-    _cancel_detail = None
-    _terminal_node = ""
-    _end_nodes = frozenset()
-    _reached_end = False
+def _reset(open_id: str) -> None:
+    """Clear everything but the last verdict, which ``_conclude`` sets right after calling this."""
+    state = _STATE.get(open_id)
+    last_event = state.last if state is not None else None
+    last_workflow_id = state.last_workflow_id if state is not None else ""
+    fresh = _RunState()
+    fresh.last = last_event
+    fresh.last_workflow_id = last_workflow_id
+    _STATE[open_id] = fresh

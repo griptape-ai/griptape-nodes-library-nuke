@@ -185,6 +185,14 @@ class TestConnect:
         assert isinstance(body["session_id"], str), "session_id must be present even when empty"
         assert body["engine_name"] == engine.name, "engine_name must survive the wire, matching discovery's name"
 
+    def test_connect_negotiates_the_multi_workflow_protocol_version_when_offered(self, client: HostClient) -> None:
+        reply = client.request(
+            Verb.CONNECT,
+            {"client_protocol_versions": [1, 2], "client_name": "smoke test", "force": True},
+        )
+        assert succeeded(reply), f"connect failed: {detail_of(reply)}"
+        assert result_of(reply)["protocol_version"] == 2
+
     def test_an_unsupported_protocol_version_is_refused_and_names_the_window(self, client: HostClient) -> None:
         reply = client.request(Verb.CONNECT, {"client_protocol_versions": [99]})
         assert not succeeded(reply)

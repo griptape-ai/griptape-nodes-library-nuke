@@ -1,0 +1,266 @@
+{
+  "declared_parameter_keys": [
+    "choices",
+    "default_value",
+    "file_format",
+    "hidden",
+    "is_list",
+    "is_sequence",
+    "name",
+    "node",
+    "parameter",
+    "settable",
+    "tooltip",
+    "type"
+  ],
+  "enums": {
+    "DisconnectCause": {
+      "CLAIM_TAKEN": "claim_taken"
+    },
+    "ExecutionState": {
+      "CANCELLED": "cancelled",
+      "FAILED": "failed",
+      "SUCCEEDED": "succeeded"
+    },
+    "NodeState": {
+      "FAILED": "failed",
+      "RESOLVED": "resolved",
+      "RUNNING": "running",
+      "UNRESOLVED": "unresolved"
+    },
+    "Notification": {
+      "EXECUTION_NODES": "NukeExecutionNodesEvent",
+      "EXECUTION_STATE": "NukeExecutionStateEvent",
+      "HOST_DISCONNECT": "NukeHostDisconnectEvent",
+      "NODE_STATE": "NukeNodeStateEvent",
+      "PARAMETER_VALUE": "NukeParameterValueEvent"
+    },
+    "ParameterSection": {
+      "INPUTS": "inputs",
+      "OUTPUTS": "outputs"
+    },
+    "ValueType": {
+      "BOOL": "GTBool",
+      "FILE": "GTFile",
+      "FLOAT": "GTFloat",
+      "IMAGE": "GTImage",
+      "INT": "GTInt",
+      "MOVIE": "GTMovie",
+      "TEXT": "GTText",
+      "UNKNOWN": "GTUnknown"
+    },
+    "Verb": {
+      "CANCEL_EXECUTION": "NukeCancelExecutionRequest",
+      "CONNECT": "NukeConnectRequest",
+      "DESCRIBE_PROJECT": "NukeDescribeProjectRequest",
+      "DESCRIBE_WORKFLOW": "NukeDescribeWorkflowRequest",
+      "DISCONNECT": "NukeDisconnectRequest",
+      "EXECUTE_WORKFLOW": "NukeExecuteWorkflowRequest",
+      "GET_CURRENT_PROJECT": "NukeGetCurrentProjectRequest",
+      "GET_EXECUTION_STATE": "NukeGetExecutionStateRequest",
+      "GET_PARAMETER_VALUES": "NukeGetParameterValuesRequest",
+      "LIST_PROJECTS": "NukeListProjectsRequest",
+      "LIST_WORKFLOWS": "NukeListWorkflowsRequest",
+      "LOAD_WORKFLOW": "NukeLoadWorkflowRequest",
+      "PING": "NukePingRequest",
+      "SET_CURRENT_PROJECT": "NukeSetCurrentProjectRequest",
+      "SET_PARAMETER_VALUES": "NukeSetParameterValuesRequest"
+    }
+  },
+  "payloads": {
+    "NukeCancelExecutionRequest": {},
+    "NukeCancelExecutionResultFailure": {},
+    "NukeCancelExecutionResultSuccess": {},
+    "NukeConnectRequest": {
+      "client_name": false,
+      "client_protocol_versions": false,
+      "force": false
+    },
+    "NukeConnectResultFailure": {
+      "host_client_name": false,
+      "host_connected_at": false,
+      "running": false,
+      "supported_protocol_versions": true,
+      "workflow_id": false
+    },
+    "NukeConnectResultSuccess": {
+      "displaced_client_name": false,
+      "engine_id": false,
+      "engine_name": false,
+      "engine_version": true,
+      "event_topic": true,
+      "host_client_name": false,
+      "host_connected_at": false,
+      "library_version": true,
+      "protocol_version": true,
+      "session_id": false,
+      "supported_protocol_versions": true,
+      "value_types": true
+    },
+    "NukeDescribeProjectRequest": {
+      "project_id": true
+    },
+    "NukeDescribeProjectResultFailure": {
+      "project_id": true
+    },
+    "NukeDescribeProjectResultSuccess": {
+      "description": true,
+      "problems": false,
+      "validation_status": true,
+      "workspace_dir": true
+    },
+    "NukeDescribeWorkflowRequest": {
+      "workflow_id": true
+    },
+    "NukeDescribeWorkflowResultFailure": {
+      "workflow_id": true
+    },
+    "NukeDescribeWorkflowResultSuccess": {
+      "description": true,
+      "inputs": true,
+      "name": true,
+      "outputs": true,
+      "workflow_id": true
+    },
+    "NukeDisconnectRequest": {
+      "client_name": false
+    },
+    "NukeDisconnectResultFailure": {},
+    "NukeDisconnectResultSuccess": {
+      "host_client_name": false,
+      "released": true
+    },
+    "NukeExecuteWorkflowRequest": {
+      "inputs": false,
+      "unresolve_first": false,
+      "workflow_id": false
+    },
+    "NukeExecuteWorkflowResultFailure": {
+      "applied_inputs": false,
+      "rejected_inputs": false,
+      "workflow_id": false
+    },
+    "NukeExecuteWorkflowResultSuccess": {
+      "applied_inputs": true,
+      "rejected_inputs": true,
+      "workflow_id": true
+    },
+    "NukeExecutionNodesEvent": {
+      "involved_nodes": true
+    },
+    "NukeExecutionStateEvent": {
+      "detail": false,
+      "state": true,
+      "terminal_node": false
+    },
+    "NukeGetCurrentProjectRequest": {},
+    "NukeGetCurrentProjectResultFailure": {},
+    "NukeGetCurrentProjectResultSuccess": {
+      "name": true,
+      "problems": false,
+      "project_id": true,
+      "validation_status": true,
+      "workspace_dir": true
+    },
+    "NukeGetExecutionStateRequest": {},
+    "NukeGetExecutionStateResultFailure": {},
+    "NukeGetExecutionStateResultSuccess": {
+      "active_nodes": true,
+      "involved_nodes": true,
+      "last_outcome": false,
+      "last_outcome_detail": false,
+      "running": true,
+      "workflow_id": false
+    },
+    "NukeGetParameterValuesRequest": {
+      "sections": false
+    },
+    "NukeGetParameterValuesResultFailure": {},
+    "NukeGetParameterValuesResultSuccess": {
+      "inputs": false,
+      "outputs": false,
+      "requested_sections": true,
+      "unavailable": false,
+      "workflow_id": true
+    },
+    "NukeHostDisconnectEvent": {
+      "cause": true,
+      "client_name": true,
+      "reason": true,
+      "replaced_by": false
+    },
+    "NukeListProjectsRequest": {
+      "include_system_builtins": false
+    },
+    "NukeListProjectsResultFailure": {},
+    "NukeListProjectsResultSuccess": {
+      "projects": true
+    },
+    "NukeListWorkflowsRequest": {
+      "runnable_only": false,
+      "templates_only": false
+    },
+    "NukeListWorkflowsResultFailure": {},
+    "NukeListWorkflowsResultSuccess": {
+      "workflows": true
+    },
+    "NukeLoadWorkflowRequest": {
+      "file_path": false,
+      "workflow_id": false
+    },
+    "NukeLoadWorkflowResultFailure": {
+      "engine_state_cleared": false,
+      "workflow_id": false
+    },
+    "NukeLoadWorkflowResultSuccess": {
+      "input_values": false,
+      "inputs": false,
+      "name": true,
+      "output_values": false,
+      "outputs": false,
+      "unavailable": false,
+      "workflow_id": true
+    },
+    "NukeNodeStateEvent": {
+      "detail": false,
+      "node_name": true,
+      "state": true
+    },
+    "NukeParameterValueEvent": {
+      "node_name": true,
+      "parameter_name": true,
+      "value": true
+    },
+    "NukePingRequest": {},
+    "NukePingResultFailure": {},
+    "NukePingResultSuccess": {},
+    "NukeSetCurrentProjectRequest": {
+      "project_id": false
+    },
+    "NukeSetCurrentProjectResultFailure": {},
+    "NukeSetCurrentProjectResultSuccess": {
+      "project_id": true,
+      "workspace_changed": true
+    },
+    "NukeSetParameterValuesRequest": {
+      "inputs": false
+    },
+    "NukeSetParameterValuesResultFailure": {
+      "workflow_id": false
+    },
+    "NukeSetParameterValuesResultSuccess": {
+      "applied_inputs": true,
+      "rejected_inputs": true,
+      "workflow_id": true
+    }
+  },
+  "protocol_version": 1,
+  "supported_protocol_versions": [
+    1
+  ],
+  "value_descriptor_keys": [
+    "engine_type",
+    "value",
+    "value_type"
+  ]
+}

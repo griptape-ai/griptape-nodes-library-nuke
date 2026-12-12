@@ -61,7 +61,8 @@ from griptape_nodes.retained_mode.events.workflow_events import (
 )
 from griptape_nodes.retained_mode.runtime.binding import bound_workflow
 
-from nuke_host_api import engine, loaded_workflow
+from nuke_host_api import engine, host_claim, loaded_workflow
+from nuke_host_api.protocol import MULTI_WORKFLOW_PROTOCOL_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -308,3 +309,8 @@ def load_responses(overrides: dict[type, Any] | None = None) -> dict[type, Any]:
     }
     responses.update(overrides or {})
     return responses
+
+
+def connect_multi_workflow_host() -> None:
+    """Hold the claim as a host that negotiated the multi-workflow protocol version."""
+    host_claim.claim("multi-workflow test host", protocol_version=MULTI_WORKFLOW_PROTOCOL_VERSION)

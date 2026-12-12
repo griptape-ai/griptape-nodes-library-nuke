@@ -39,6 +39,14 @@ def _local_time(epoch_seconds: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch_seconds))
 
 
+def _activity(running_workflow_ids: list[str]) -> str:
+    if not running_workflow_ids:
+        return ""
+    if len(running_workflow_ids) == 1:
+        return f"A workflow ({running_workflow_ids[0]}) is running now. "
+    return f"Workflows ({', '.join(running_workflow_ids)}) are running now. "
+
+
 @verb(NukeConnectRequest)
 async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSuccess | NukeConnectResultFailure:
     offered = request.client_protocol_versions or [PROTOCOL_VERSION]
@@ -69,12 +77,15 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
             supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
         )
 
-    attempt = host_claim.claim(client, force=request.force)
+    attempt = host_claim.claim(client, force=request.force, protocol_version=mutual[0])
 
     if not attempt.granted:
-        running = await flow_run.busy()
-        workflow_id = loaded_workflow.workflow_id()
-        activity = f"A workflow{f' ({workflow_id})' if workflow_id else ''} is running now. " if running else ""
+        loaded = loaded_workflow.all_loaded()
+        running_workflow_ids = [entry.name for entry in loaded if await flow_run.busy(entry.open_id)]
+        running = bool(running_workflow_ids)
+        # One field for one workflow, as in version 1; with several loaded only the list can say which.
+        workflow_id = loaded[0].name if len(loaded) == 1 else ""
+        activity = _activity(running_workflow_ids)
         return failure(
             NukeConnectResultFailure,
             attempted=f"to connect {client}",
@@ -89,6 +100,7 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
             host_connected_at=attempt.holder.connected_at,
             running=running,
             workflow_id=workflow_id,
+            running_workflow_ids=running_workflow_ids,
         )
 
     if attempt.displaced:

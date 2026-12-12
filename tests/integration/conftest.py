@@ -30,9 +30,9 @@ if TYPE_CHECKING:
 def _reset_engine() -> None:
     """Drop the root ``Engine`` and clear its process-global registries."""
     reset_root_engine()
-    loaded_workflow.forget()
+    loaded_workflow.forget_all()
     LibraryRegistry._clear()
-    run_outcome.clear()
+    run_outcome.clear_all()
 
 
 @pytest.fixture(autouse=True)

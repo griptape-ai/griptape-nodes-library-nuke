@@ -23,7 +23,7 @@ from griptape_nodes.retained_mode.events.context_events import (
 from griptape_nodes.retained_mode.events.execution_events import GetFlowStateRequest, StartFlowRequest
 from griptape_nodes.retained_mode.events.parameter_events import GetParameterValueRequest
 
-from nuke_host_api import flow_run, loaded_workflow
+from nuke_host_api import loaded_workflow
 from nuke_host_api.events import (
     NukeExecuteWorkflowRequest,
     NukeExecuteWorkflowResultFailure,
@@ -36,6 +36,7 @@ from nuke_host_api.events import (
     NukeLoadWorkflowResultSuccess,
 )
 from nuke_host_api.handlers import handle_execute_workflow, handle_get_parameter_values, handle_load_workflow
+from tests.detached_run import settled
 from tests.unit.host_api_fakes import FakeEngine, execute_responses, load_responses, use_engine
 
 
@@ -215,7 +216,7 @@ class TestVerbs:
         loaded_workflow.record("wf1-open", "wf1", opened_by_host=True)
 
         result = await handle_execute_workflow(NukeExecuteWorkflowRequest(inputs={"Start Flow": {"topic": "x"}}))
-        await flow_run._RUN  # type: ignore[misc]
+        await settled()
 
         assert isinstance(result, NukeExecuteWorkflowResultSuccess)
         assert result.workflow_id == "wf1"
