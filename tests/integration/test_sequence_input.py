@@ -10,6 +10,7 @@ import pytest
 
 from execution.direct import DirectSubprocessProvider, sanitize_nuke_launch_env
 from execution.installations import resolve_headless_launch
+from execution.provider import JobStatus
 from nuke_runner.manifest import JobManifest, ManifestInput, ManifestOutput
 
 NUKE_EXE = os.environ.get("NUKE_EXECUTABLE")
@@ -83,7 +84,9 @@ def _run(script: str, frames_dir: str, out_dir: pathlib.Path, first: int | None,
     env = sanitize_nuke_launch_env(os.environ, {})
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
     provider = DirectSubprocessProvider(launch, env=env)
-    return provider.result(provider.submit(manifest))
+    result = provider.result(provider.submit(manifest))
+    assert result.status is JobStatus.SUCCEEDED, result.completion_error or "\n".join(result.stderr_tail)
+    return result
 
 
 def test_sequence_input_renders_every_frame_distinctly(
@@ -95,7 +98,7 @@ def test_sequence_input_renders_every_frame_distinctly(
     out_dir.mkdir()
 
     result = _run(script, frames_dir, out_dir, first=1, last=LAST_FRAME)
-    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.log[-20:])
+    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.stderr_tail)
 
     written = sorted(out_dir.glob("out.*.png"))
     assert len(written) == LAST_FRAME, f"expected {LAST_FRAME} output frames, got {len(written)}"
@@ -118,7 +121,7 @@ def test_sequence_input_path_containing_space_still_carries_its_range(
     out_dir.mkdir()
 
     result = _run(script, str(spaced_dir), out_dir, first=1, last=LAST_FRAME)
-    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.log[-20:])
+    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.stderr_tail)
 
     written = sorted(out_dir.glob("out.*.png"))
     assert len(written) == LAST_FRAME
@@ -133,7 +136,7 @@ def test_single_file_input_without_range_still_loads(sequence_script: tuple[str,
     out_dir.mkdir()
 
     result = _run(script, frames_dir, out_dir, first=None, last=None)
-    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.log[-20:])
+    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.stderr_tail)
     assert list(out_dir.glob("out.*.png")), "no output written for a rangeless input"
 
 
@@ -144,7 +147,7 @@ def test_write_authored_as_exr_produces_real_pngs_at_a_png_destination(tmp_path:
     out_dir.mkdir()
 
     result = _run(script, frames_dir, out_dir, first=1, last=LAST_FRAME)
-    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.log[-20:])
+    assert result.return_code == 0, f"runner exited {result.return_code}:\n" + "\n".join(result.stderr_tail)
 
     written = sorted(out_dir.glob("out.*.png"))
     assert len(written) == LAST_FRAME, f"expected {LAST_FRAME} output frames, got {len(written)}"

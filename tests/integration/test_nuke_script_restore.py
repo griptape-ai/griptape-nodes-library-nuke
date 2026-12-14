@@ -155,7 +155,10 @@ def test_reopening_a_workflow_with_stale_annotations_warns_and_preserves_ports(
 
         def submit(self, manifest: JobManifest) -> str:
             manifests.append(manifest)
-            if not manifest.bake_output_path:
+            if manifest.bake_output_path:
+                shutil.copyfile(manifest.script, manifest.bake_output_path)
+                self.outputs = {"baked_script": manifest.bake_output_path}
+            else:
                 path = manifest.outputs["constantoutput"].path
                 Path(path).write_bytes(b"rendered image")
                 self.outputs = {"constantoutput": path}

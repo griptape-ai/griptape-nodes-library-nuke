@@ -91,6 +91,8 @@ names the installation and field and explains how to fix it. Fix the entry befor
 installation list, even when you want a different installation. An explicit **Nuke Executable
 (override)** can still launch Nuke directly.
 
+A Rez or custom launcher must keep Nuke in the foreground and wait for it to exit. It must forward termination to Nuke and wait for it to stop, or replace itself with Nuke where the platform supports this. The job provider can terminate only the process it started. A launcher that leaves Nuke running can cause it to keep rendering after job cleanup. The editor's Cancel button does not currently stop an in-progress Nuke subprocess.
+
 ## Other Nuke settings
 
 Set these alongside `installations` in the same config file.
