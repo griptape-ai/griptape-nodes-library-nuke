@@ -32,6 +32,6 @@ def test_runner_executes_constant_write_node_and_produces_output(tmp_path: pathl
     handle = provider.submit(manifest)
     result = provider.result(handle)
 
-    assert result.status is JobStatus.SUCCEEDED, result.completion_error or "\n".join(result.log)
+    assert result.status is JobStatus.SUCCEEDED, result.completion_error or "\n".join(result.stderr_tail)
     assert result.outputs.get("result") == out_path
     assert os.path.exists(out_path), "output PNG was not written"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -70,13 +71,13 @@ sys.exit(8)
 
     assert result.status is JobStatus.FAILED
     assert result.return_code == 8
-    assert result.stdout[-1] == "stdout finished"
-    assert result.log[-1] == "stderr finished"
-    assert "ERROR: early failure" in result.stderr_diagnostics
-    warnings = [line for line in result.stderr_diagnostics if line.startswith("WARNING:")]
-    assert len(warnings) == 1 and len(warnings[0]) <= 1024
-    assert len(result.stdout) <= 100
-    assert len(result.stderr_diagnostics) <= 100
-    assert len(result.log) <= 20
-    assert result.omitted_log_lines == 8004 - len(result.stdout) - len(result.stderr_diagnostics)
+    assert result.stdout_diagnostics == []
+    assert result.stderr_tail == ["stderr progress"] * 19 + ["stderr finished"]
+    assert result.stderr_diagnostics == [
+        *([(logging.INFO, "stderr progress")] * 96),
+        (logging.INFO, "stderr finished"),
+        (logging.WARNING, "WARNING: " + "x" * 491),
+        (logging.ERROR, "ERROR: early failure"),
+    ]
+    assert result.omitted_log_lines == 7905
     assert list(tmp_path.iterdir()) == []

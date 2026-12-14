@@ -1164,7 +1164,7 @@ class TestRenderOutcomes:
             if scenario == "publication-failed":
                 assert "disk full" in render_node._set_status_results.call_args.kwargs["result_details"]
 
-    def test_verbose_runner_logs_are_bounded_and_keep_early_errors(
+    def test_forwards_provider_severity_and_omission_count(
         self, render_node: Any, caplog: pytest.LogCaptureFixture
     ) -> None:
         result = JobResult(
@@ -1172,16 +1172,19 @@ class TestRenderOutcomes:
             JobStatus.FAILED,
             1,
             omitted_log_lines=37,
-            stderr_diagnostics=["ERROR: early diagnostic", *[f"WARNING: warning {i}" for i in range(300)]],
-            stdout=[f"progress {i}" for i in range(300)],
+            stderr_diagnostics=[(logging.WARNING, "runner diagnostic"), (logging.ERROR, "ERROR: early diagnostic")],
+            stdout_diagnostics=["progress"],
         )
 
         with caplog.at_level(logging.INFO, logger="griptape_nodes.nuke"):
             render_node._forward_runner_logs(result)
 
-        assert len(caplog.records) <= 100
-        assert "ERROR: early diagnostic" in caplog.text
-        assert "Omitted 539 Nuke log lines" in caplog.text
+        assert [(record.levelno, record.getMessage()) for record in caplog.records] == [
+            (logging.INFO, "Nuke: progress"),
+            (logging.WARNING, "Nuke (error): runner diagnostic"),
+            (logging.ERROR, "Nuke (error): ERROR: early diagnostic"),
+            (logging.WARNING, "Omitted 37 Nuke log lines."),
+        ]
 
     @pytest.mark.parametrize("return_code", [0, 1])
     def test_forwards_both_streams_on_either_exit(
@@ -1200,8 +1203,8 @@ class TestRenderOutcomes:
                 "handle",
                 status,
                 return_code,
-                stderr_diagnostics=["WARNING: runner diagnostic"],
-                stdout=["script callback"],
+                stderr_diagnostics=[(logging.WARNING, "WARNING: runner diagnostic")],
+                stdout_diagnostics=["script callback"],
             )
             render_node.process()
 
@@ -2125,9 +2128,7 @@ class TestProcess:
         ):
             provider = mock_provider.return_value
             provider.submit.return_value = "handle-123"
-            provider.result.return_value = JobResult(
-                handle="handle-123", status=JobStatus.SUCCEEDED, return_code=0, log=[], outputs={}
-            )
+            provider.result.return_value = JobResult(handle="handle-123", status=JobStatus.SUCCEEDED, return_code=0)
 
             node.process()
 
@@ -2162,7 +2163,6 @@ class TestProcess:
             handle="handle-123",
             status=JobStatus.SUCCEEDED,
             return_code=0,
-            log=[],
             outputs={"result": str(out_file)},
         )
 
@@ -2221,8 +2221,8 @@ class TestProcess:
             handle="handle-456",
             status=JobStatus.FAILED,
             return_code=1,
-            log=["Error: missing licence"],
-            stderr_diagnostics=["Error: missing licence"],
+            stderr_tail=["Error: missing licence"],
+            stderr_diagnostics=[(logging.INFO, "Error: missing licence")],
             outputs={},
         )
 
@@ -2278,7 +2278,6 @@ class TestProcess:
             handle="handle-789",
             status=JobStatus.SUCCEEDED,
             return_code=0,
-            log=[],
             outputs={},
         )
 

@@ -10,7 +10,6 @@ import stat
 import tempfile
 import urllib.request
 import uuid
-from collections import deque
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
@@ -84,9 +83,8 @@ _DEFAULT_FRAME = 1001
 _SEQUENCE_OUTPUT_FRAME_PATTERN = "frame_####.png"
 _NODE_OUTPUT_SITUATION = "save_node_output"
 _FOUNDRY_LICENSE_VAR = "foundry_LICENSE"
-_MAX_LOG_EVENTS = 100
 _FAILURE_LOG_LINES = 5
-_MAX_LOG_LINE_LENGTH = 500
+_FAILURE_LOG_LINE_LENGTH = 500
 
 _NO_ANNOTATIONS_WARNING = (
     "This node has no inputs or outputs. Click Open in Nuke to annotate the script, then click Refresh UI."
@@ -336,7 +334,7 @@ def _headless_failure(
         details = exit_message.format(code=result.return_code)
     else:
         details = result.completion_error or "Nuke job failed."
-    tail = result.log[-log_lines:]
+    tail = result.stderr_tail[-log_lines:]
     if log_line_length is not None:
         tail = [line[-log_line_length:] for line in tail]
     if not tail and result.return_code != 0 and empty_log is not None:
@@ -1272,35 +1270,12 @@ class NukeScriptNode(SuccessFailureNode):
     def _forward_runner_logs(result: JobResult) -> None:
         # NOTE(DH): Engine workers can omit the node name, so these logs may be missing from the node's Logs panel.
         # https://github.com/griptape-ai/griptape-nodes-engine/issues/6557
-        errors: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
-        warnings: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
-        regular: deque[str] = deque(maxlen=_MAX_LOG_EVENTS)
-        for line in result.stdout[-_MAX_LOG_EVENTS:]:
-            regular.append(f"Nuke: {line[:_MAX_LOG_LINE_LENGTH]}")
-        for line in result.stderr_diagnostics:
-            message = f"Nuke (error): {line[:_MAX_LOG_LINE_LENGTH]}"
-            if line.startswith(("ERROR:", "FATAL:")):
-                errors.append(message)
-            elif line.startswith("WARNING:"):
-                warnings.append(message)
-            else:
-                regular.append(message)
-
-        total = len(result.stdout) + len(result.stderr_diagnostics) + result.omitted_log_lines
-        limit = _MAX_LOG_EVENTS - (total > _MAX_LOG_EVENTS)
-        remaining = limit
-        selected: list[tuple[int, list[str]]] = []
-        for level, lines in ((logging.ERROR, errors), (logging.WARNING, warnings), (logging.INFO, regular)):
-            if remaining:
-                tail = list(lines)[-remaining:]
-                selected.append((level, tail))
-                remaining -= len(tail)
-        for level, lines in reversed(selected):
-            for line in lines:
-                _logger.log(level, "%s", line)
-        omitted = total - limit + remaining
-        if omitted:
-            _logger.warning("Omitted %d Nuke log lines.", omitted)
+        for line in result.stdout_diagnostics:
+            _logger.info("Nuke: %s", line)
+        for level, line in result.stderr_diagnostics:
+            _logger.log(level, "Nuke (error): %s", line)
+        if result.omitted_log_lines:
+            _logger.warning("Omitted %d Nuke log lines.", result.omitted_log_lines)
 
     def _report_render_failure(self, error: Exception) -> None:
         self._set_status_results(was_successful=False, result_details=f"FAILURE: {error}")
@@ -1419,7 +1394,7 @@ class NukeScriptNode(SuccessFailureNode):
                 result,
                 "Nuke exited with return code {code}. See Logs for details.",
                 _FAILURE_LOG_LINES,
-                log_line_length=_MAX_LOG_LINE_LENGTH,
+                log_line_length=_FAILURE_LOG_LINE_LENGTH,
             ):
                 self._report_render_failure(RuntimeError(failure))
                 return

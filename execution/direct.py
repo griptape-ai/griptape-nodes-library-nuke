@@ -20,7 +20,8 @@ if TYPE_CHECKING:
 
 _CANCEL_GRACE_SECONDS = 5
 _MAX_DIAGNOSTIC_LINES = 100
-_MAX_LOG_LINE_LENGTH = 1024
+_MAX_CAPTURE_LINE_LENGTH = 1024
+_MAX_DIAGNOSTIC_LINE_LENGTH = 500
 _STDERR_TAIL_LINES = 20
 
 # Inherited Qt plugins and Python settings can load extensions built for the engine's ABI
@@ -55,7 +56,6 @@ class _Job:
     manifest_path: str
     output_manifest_path: str
     is_bake: bool
-    completion: _Completion | None = None
 
 
 def _delete_manifests(*paths: str | None) -> None:
@@ -94,31 +94,30 @@ def _read_outputs(job: _Job) -> dict[str, str]:
     return outputs
 
 
-def _completion(job: _Job, return_code: int) -> _Completion:
-    if job.completion is None:
-        if return_code != 0:
-            job.completion = _Completion(JobStatus.FAILED, {})
-        else:
-            try:
-                job.completion = _Completion(JobStatus.SUCCEEDED, _read_outputs(job))
-            except _OutputManifestError as exc:
-                job.completion = _Completion(JobStatus.FAILED, {}, str(exc))
-    return job.completion
+def _read_completion(job: _Job, return_code: int) -> _Completion:
+    if return_code != 0:
+        return _Completion(JobStatus.FAILED, {})
+    try:
+        return _Completion(JobStatus.SUCCEEDED, _read_outputs(job))
+    except _OutputManifestError as exc:
+        return _Completion(JobStatus.FAILED, {}, str(exc))
 
 
 def _read_log_lines(pipe: IO[str]) -> Iterator[str]:
-    while chunk := pipe.readline(_MAX_LOG_LINE_LENGTH + 1):
-        line = chunk[:_MAX_LOG_LINE_LENGTH].removesuffix("\n")
+    while chunk := pipe.readline(_MAX_CAPTURE_LINE_LENGTH + 1):
+        line = chunk[:_MAX_CAPTURE_LINE_LENGTH].removesuffix("\n")
         # Keep the diagnostic prefix of long lines and drain the rest in bounded chunks.
-        while len(chunk) > _MAX_LOG_LINE_LENGTH and not chunk.endswith("\n"):
-            chunk = pipe.readline(_MAX_LOG_LINE_LENGTH + 1)
+        while len(chunk) > _MAX_CAPTURE_LINE_LENGTH and not chunk.endswith("\n"):
+            chunk = pipe.readline(_MAX_CAPTURE_LINE_LENGTH + 1)
         if line:
             yield line
 
 
 @dataclass
 class _CapturedLog:
-    diagnostics: list[str]
+    errors: deque[str]
+    warnings: deque[str]
+    regular: deque[str]
     tail: list[str]
     line_count: int
 
@@ -140,13 +139,29 @@ def _capture_log(pipe: IO[str], *, stderr: bool = False) -> _CapturedLog:
         else:
             regular.append(line)
 
-    diagnostics: list[str] = []
-    for lines in (errors, warnings, regular):
-        remaining = _MAX_DIAGNOSTIC_LINES - len(diagnostics)
+    return _CapturedLog(errors, warnings, regular, list(tail), count)
+
+
+def _select_diagnostics(stdout: _CapturedLog, stderr: _CapturedLog) -> tuple[list[str], list[tuple[int, str]], int]:
+    total = stdout.line_count + stderr.line_count
+    # The omission warning takes one event when the output exceeds the budget.
+    remaining = _MAX_DIAGNOSTIC_LINES - (total > _MAX_DIAGNOSTIC_LINES)
+    stderr_diagnostics: list[tuple[int, str]] = []
+    for level, lines in (
+        (logging.ERROR, stderr.errors),
+        (logging.WARNING, stderr.warnings),
+        (logging.INFO, stderr.regular),
+    ):
         if not remaining:
             break
-        diagnostics.extend(list(lines)[-remaining:])
-    return _CapturedLog(diagnostics, list(tail), count)
+        selected = list(lines)[-remaining:]
+        # Forward lower-severity groups first while keeping the order within each group.
+        stderr_diagnostics[:0] = [(level, line[:_MAX_DIAGNOSTIC_LINE_LENGTH]) for line in selected]
+        remaining -= len(selected)
+    stdout_lines = list(stdout.regular)[-remaining:] if remaining else []
+    stdout_diagnostics = [line[:_MAX_DIAGNOSTIC_LINE_LENGTH] for line in stdout_lines]
+    omitted = total - len(stdout_diagnostics) - len(stderr_diagnostics)
+    return stdout_diagnostics, stderr_diagnostics, omitted
 
 
 class DirectSubprocessProvider:
@@ -195,9 +210,10 @@ class DirectSubprocessProvider:
         return handle
 
     def status(self, handle: str) -> JobStatus:
+        """Return a provisional status; only result() waits for both log pipes to reach EOF."""
         job = self._jobs[handle]
         code = job.process.poll()
-        return JobStatus.RUNNING if code is None else _completion(job, code).status
+        return JobStatus.RUNNING if code is None else _read_completion(job, code).status
 
     def stream_logs(self, handle: str) -> Iterator[str]:
         # Streaming consumes stderr, so result() can only include unread lines.
@@ -246,20 +262,18 @@ class DirectSubprocessProvider:
                 stdout = stdout_capture.result()
                 stderr = stderr_capture.result()
                 return_code = process.wait()
-                completion = _completion(job, return_code)
+                completion = _read_completion(job, return_code)
+                stdout_diagnostics, stderr_diagnostics, omitted = _select_diagnostics(stdout, stderr)
                 return JobResult(
                     handle=handle,
                     status=completion.status,
                     return_code=return_code,
                     outputs=completion.outputs,
-                    log=stderr.tail,
+                    stderr_tail=stderr.tail,
                     completion_error=completion.error,
-                    stdout=stdout.diagnostics,
-                    stderr_diagnostics=stderr.diagnostics,
-                    omitted_log_lines=stdout.line_count
-                    - len(stdout.diagnostics)
-                    + stderr.line_count
-                    - len(stderr.diagnostics),
+                    stdout_diagnostics=stdout_diagnostics,
+                    stderr_diagnostics=stderr_diagnostics,
+                    omitted_log_lines=omitted,
                 )
             finally:
                 if process.returncode is None:

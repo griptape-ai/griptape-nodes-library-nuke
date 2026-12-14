@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import os
 import runpy
 import subprocess
@@ -89,7 +90,7 @@ def test_submit_passes_environment_without_serialising_it_and_keeps_the_license_
 
     assert start.call_args.kwargs["env"] == env
     assert "env" not in payload
-    assert result.log == [diagnostic]
+    assert result.stderr_tail == [diagnostic]
 
 
 @pytest.mark.parametrize("gui", [False, True], ids=["headless", "gui"])
@@ -241,27 +242,28 @@ def test_wrapper_zero_exit_cannot_hide_runner_failure(provider: DirectSubprocess
     assert result.outputs == {}
 
 
-@pytest.mark.parametrize(
-    ("completion", "expected_status"),
-    [
-        pytest.param('{"succeeded": true, "outputs": {}}', JobStatus.SUCCEEDED, id="success"),
-        pytest.param("{", JobStatus.FAILED, id="invalid"),
-    ],
-)
-def test_terminal_polls_and_result_read_the_manifest_once(
-    provider: DirectSubprocessProvider, completion: str, expected_status: JobStatus
+@pytest.mark.parametrize("initial_manifest", [None, "{"], ids=["missing", "truncated"])
+def test_result_rechecks_runner_confirmation_after_a_provisional_failure(
+    provider: DirectSubprocessProvider, initial_manifest: str | None
 ) -> None:
+    # Given the launcher exited before the runner finished writing its manifest.
     with patch("execution.direct.subprocess.Popen", return_value=_mock_process(poll_return=0)) as launch:
         handle = provider.submit(_make_manifest())
-    Path(launch.call_args.args[0][-1]).write_text(completion, encoding="utf-8")
+    input_path, output_path = (Path(path) for path in launch.call_args.args[0][4::2])
+    if initial_manifest is not None:
+        output_path.write_text(initial_manifest, encoding="utf-8")
 
-    with patch("execution.direct.json.load", wraps=json.load) as read_manifest:
-        first_status = provider.status(handle)
-        second_status = provider.status(handle)
-        result = provider.result(handle)
+    # When a caller polls, then collects the result after runner confirmation.
+    status = provider.status(handle)
+    output_path.write_text('{"succeeded": true, "outputs": {"image": "/tmp/out.png"}}', encoding="utf-8")
+    result = provider.result(handle)
 
-    assert first_status is second_status is result.status is expected_status
-    read_manifest.assert_called_once()
+    assert status is JobStatus.FAILED
+    assert result.status is JobStatus.SUCCEEDED
+    assert result.outputs == {"image": "/tmp/out.png"}
+    assert result.completion_error is None
+    assert not input_path.exists()
+    assert not output_path.exists()
 
 
 @pytest.mark.parametrize("error_type", [OSError, asyncio.CancelledError])
@@ -340,7 +342,7 @@ def test_nonzero_exit_preserves_exit_code_and_stderr(
     assert status is JobStatus.FAILED
     assert result.status is JobStatus.FAILED
     assert result.return_code == 2
-    assert result.log == ["Nuke could not render"]
+    assert result.stderr_tail == ["Nuke could not render"]
     assert result.completion_error is None
     assert not input_path.exists()
     assert not output_path.exists()
@@ -403,9 +405,30 @@ def test_result_keeps_stdout_and_stderr(provider: DirectSubprocessProvider, retu
 
     assert result.return_code == return_code
     assert result.status is (JobStatus.FAILED if return_code else JobStatus.SUCCEEDED)
-    assert result.stdout == ["script callback"]
-    assert result.log == ["runner diagnostic"]
-    assert result.stderr_diagnostics == ["runner diagnostic"]
+    assert result.stdout_diagnostics == ["script callback"]
+    assert result.stderr_tail == ["runner diagnostic"]
+    assert result.stderr_diagnostics == [(logging.INFO, "runner diagnostic")]
+
+
+@pytest.mark.parametrize(
+    ("stdout_count", "omitted"),
+    [pytest.param(99, 0, id="100-lines"), pytest.param(100, 2, id="101-lines")],
+)
+def test_diagnostic_budget_covers_both_streams_and_reserves_the_omission_warning(
+    provider: DirectSubprocessProvider, stdout_count: int, omitted: int
+) -> None:
+    process = _mock_process(poll_return=1)
+    stdout = [f"progress {i}" for i in range(stdout_count)]
+    process.stdout = StringIO("\n".join(stdout))
+    process.stderr = StringIO("FATAL: early diagnostic\n")
+    with patch("execution.direct.subprocess.Popen", return_value=process):
+        handle = provider.submit(_make_manifest())
+
+    result = provider.result(handle)
+
+    assert result.stderr_diagnostics == [(logging.ERROR, "FATAL: early diagnostic")]
+    assert result.stdout_diagnostics == stdout[omitted:]
+    assert result.omitted_log_lines == omitted
 
 
 def test_submit_rechecks_executable_in_prepared_launch(
