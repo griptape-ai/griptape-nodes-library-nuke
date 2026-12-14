@@ -12,6 +12,7 @@ from nuke_host_api.engine import (
     event_topic,
     join_session_as_host,
     leave_session_as_host,
+    offered_protocol_versions,
     session_id,
 )
 from nuke_host_api.events import (
@@ -27,7 +28,6 @@ from nuke_host_api.events import (
 )
 from nuke_host_api.protocol import (
     PROTOCOL_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS,
     VALUE_TYPES,
     DisconnectCause,
 )
@@ -50,18 +50,19 @@ def _activity(running_workflow_ids: list[str]) -> str:
 @verb(NukeConnectRequest)
 async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSuccess | NukeConnectResultFailure:
     offered = request.client_protocol_versions or [PROTOCOL_VERSION]
-    mutual = sorted(set(offered) & set(SUPPORTED_PROTOCOL_VERSIONS), reverse=True)
+    supported = list(offered_protocol_versions())
+    mutual = sorted(set(offered) & set(supported), reverse=True)
 
     if not mutual:
         return failure(
             NukeConnectResultFailure,
             attempted=f"to connect a host speaking protocol version(s) {offered}",
             because=(
-                f"this library supports {list(SUPPORTED_PROTOCOL_VERSIONS)}. "
+                f"this library supports {supported} on this engine. "
                 f"Update the host plugin, or install a library version that still supports it."
             ),
             error=ValueError,
-            supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+            supported_protocol_versions=supported,
         )
 
     client = host_claim.canonical_name(request.client_name)
@@ -74,14 +75,14 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
                 "Send a client_name that differs per session, such as the script name and user."
             ),
             error=ValueError,
-            supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+            supported_protocol_versions=supported,
         )
 
     attempt = host_claim.claim(client, force=request.force, protocol_version=mutual[0])
 
     if not attempt.granted:
         loaded = loaded_workflow.all_loaded()
-        running_workflow_ids = [entry.name for entry in loaded if await flow_run.busy(entry.open_id)]
+        running_workflow_ids = [entry.name for entry in loaded if await flow_run.busy(entry)]
         running = bool(running_workflow_ids)
         # One field for one workflow, as in version 1; with several loaded only the list can say which.
         workflow_id = loaded[0].name if len(loaded) == 1 else ""
@@ -95,7 +96,7 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
                 f"Send force=true to become that host instead. The other host is not disconnected, "
                 f"keeps its own event subscription, and can still drive this engine."
             ),
-            supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+            supported_protocol_versions=supported,
             host_client_name=attempt.holder.client_name,
             host_connected_at=attempt.holder.connected_at,
             running=running,
@@ -130,7 +131,7 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
 
     return NukeConnectResultSuccess(
         protocol_version=mutual[0],
-        supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+        supported_protocol_versions=supported,
         engine_version=await engine_version(),
         library_version=library_version.version(),
         event_topic=event_topic(),

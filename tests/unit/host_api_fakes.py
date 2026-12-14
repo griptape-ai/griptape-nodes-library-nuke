@@ -311,3 +311,11 @@ def load_responses(overrides: dict[type, Any] | None = None) -> dict[type, Any]:
 def connect_multi_workflow_host() -> None:
     """Hold the claim as a host that negotiated the multi-workflow protocol version."""
     host_claim.claim("multi-workflow test host", protocol_version=MULTI_WORKFLOW_PROTOCOL_VERSION)
+
+
+class EnvelopeWorkflow:
+    """Stands in for an engine whose listeners can read each event's workflow, set as `current`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.current: str | None = None
+        monkeypatch.setattr(engine, "_envelope_workflow_id", lambda: self.current)

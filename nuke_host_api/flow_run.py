@@ -1,3 +1,5 @@
+"""Start, reserve, and cancel the host's runs, one at a time per loaded workflow."""
+
 from __future__ import annotations
 
 import asyncio
@@ -17,60 +19,73 @@ from nuke_host_api import engine, loaded_workflow, notify, run_outcome
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from nuke_host_api.loaded_workflow import LoadedWorkflow
+
 logger = logging.getLogger("griptape_nodes")
 
-# Every piece of per-run state here is keyed by the loaded workflow's open_id, so two different
-# loaded workflows can each have their own reservation, task, and in-flight cancels. A second run
-# of the *same* open_id while one is pending is still refused -- that guard's intent is correct;
-# only its scope (session-wide -> per-workflow) changed.
-_RUN: dict[str, asyncio.Task[None]] = {}
-_RESERVED: set[str] = set()
-_CANCELS: dict[str, set[asyncio.Task[engine.Attempt[CancelFlowResultSuccess]]]] = {}
+_LOADING = False
 
 
 @contextmanager
-def reserve(open_id: str) -> Iterator[bool]:
-    """Reserve before execute's first await so a racing execute on the same workflow is refused before writing inputs."""
-    if pending(open_id):
+def loading() -> Iterator[bool]:
+    """Hold for a whole load, so a second load is refused rather than racing it."""
+    global _LOADING  # noqa: PLW0603
+    if _LOADING:
         yield False
         return
-    _RESERVED.add(open_id)
+    _LOADING = True
     try:
         yield True
     finally:
-        _RESERVED.discard(open_id)
+        _LOADING = False
 
 
-def start(flow_name: str, open_id: str, workflow_id: str, end_nodes: frozenset[str]) -> None:
-    run_outcome.begin_host_run(open_id, end_nodes)
-    _RUN[open_id] = asyncio.create_task(_run(flow_name, open_id, workflow_id))
+@contextmanager
+def reserve(*workflows: LoadedWorkflow) -> Iterator[bool]:
+    """Reserve before the first await, so a racing execute or load of the same workflow is refused before it writes."""
+    if any(pending(workflow) for workflow in workflows):
+        yield False
+        return
+    for workflow in workflows:
+        workflow.run.reserved = True
+    try:
+        yield True
+    finally:
+        for workflow in workflows:
+            workflow.run.reserved = False
 
 
-async def cancel(flow_name: str, open_id: str) -> engine.Attempt[CancelFlowResultSuccess]:
+def start(flow_name: str, workflow: LoadedWorkflow, end_nodes: frozenset[str]) -> None:
+    run_outcome.begin_host_run(workflow.outcome, end_nodes)
+    workflow.run.task = asyncio.create_task(_run(flow_name, workflow))
+
+
+async def cancel(flow_name: str, workflow: LoadedWorkflow) -> engine.Attempt[CancelFlowResultSuccess]:
     """Track every cancel because the start request can finish before cancellation is reported."""
     task = asyncio.create_task(engine.request(CancelFlowRequest(flow_name=flow_name), CancelFlowResultSuccess))
-    _CANCELS.setdefault(open_id, set()).add(task)
-    task.add_done_callback(lambda done: _CANCELS.get(open_id, set()).discard(done))
+    workflow.run.cancels.add(task)
+    task.add_done_callback(workflow.run.cancels.discard)
     return await task
 
 
-def pending(open_id: str) -> bool:
-    """True from reservation until that workflow's run verdict is published."""
-    run = _RUN.get(open_id)
-    return open_id in _RESERVED or (run is not None and not run.done())
+def pending(workflow: LoadedWorkflow) -> bool:
+    """True from reservation until the run's verdict is published."""
+    task = workflow.run.task
+    return workflow.run.reserved or (task is not None and not task.done())
 
 
-async def busy(open_id: str) -> bool:
-    return pending(open_id) or await loaded_workflow.running(open_id)
+async def busy(workflow: LoadedWorkflow) -> bool:
+    return pending(workflow) or await loaded_workflow.running(workflow)
 
 
 async def engine_busy() -> bool:
-    """Like `busy`, but counting every open workflow's run, for verbs that affect them all."""
-    any_pending = bool(_RESERVED) or any(not run.done() for run in _RUN.values())
-    return any_pending or await engine.any_workflow_running()
+    """Whether anything is loading or running in any open workflow, for verbs that affect them all."""
+    if _LOADING or any(pending(workflow) for workflow in loaded_workflow.all_loaded()):
+        return True
+    return await engine.any_workflow_running()
 
 
-async def _run(flow_name: str, open_id: str, workflow_id: str) -> None:
+async def _run(flow_name: str, workflow: LoadedWorkflow) -> None:
     """Wait for pending cancels because their terminal events may follow the start response."""
     failure: str | None = f"the start request for flow '{flow_name}' ended without an answer."
     raised = False
@@ -85,10 +100,9 @@ async def _run(flow_name: str, open_id: str, workflow_id: str) -> None:
         logger.exception("Nuke host API: %s", failure)
         raised = True
     finally:
-        cancels = _CANCELS.get(open_id)
-        while cancels:
-            await asyncio.wait(set(cancels))
+        while workflow.run.cancels:
+            await asyncio.wait(set(workflow.run.cancels))
         # A run left open would hold every later editor run's verdict.
         if failure is not None and not raised:
             logger.error("Nuke host API: %s", failure)
-        notify.publish(run_outcome.conclude(open_id, failure, workflow_id))
+        notify.publish(run_outcome.conclude(workflow.outcome, failure, workflow.name))

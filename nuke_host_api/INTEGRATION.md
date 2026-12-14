@@ -364,7 +364,7 @@ other verbs answer without it.
 | `NukeConnectResultSuccess` field | Type | Notes |
 |---|---|---|
 | `protocol_version` | `int` | Highest mutual version. Use only this version's vocabulary for the session |
-| `supported_protocol_versions` | `list[int]` | Full support window, diagnostic |
+| `supported_protocol_versions` | `list[int]` | The versions this engine can serve, diagnostic |
 | `engine_version` | `str` | Display only |
 | `library_version` | `str` | Display only |
 | `event_topic` | `str` | The topic notifications are published on. Subscribe to it or receive none |
@@ -427,7 +427,7 @@ refusal names no host; a version refusal reports the support window:
 
 | `NukeConnectResultFailure` field | Type | Notes |
 |---|---|---|
-| `supported_protocol_versions` | `list[int]` | Full support window |
+| `supported_protocol_versions` | `list[int]` | The versions this engine can serve |
 | `host_client_name` | `str` | The claim holder on a claim refusal, otherwise empty |
 | `host_connected_at` | `float` | Epoch seconds the holder connected, otherwise `0.0` |
 | `running` | `bool` | On a claim refusal, whether any workflow the holder loaded is executing or about to. Otherwise `false` |
@@ -1356,7 +1356,7 @@ collapse into four notifications; `NukeHostDisconnectEvent` is library-generated
 | `node_name` | `str` | |
 | `state` | `str` | `unresolved`, `running`, `resolved`, `failed` |
 | `detail` | `str` | Error text when failed, otherwise empty |
-| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty only when work bound to no workflow arrives while several are loaded |
+| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty when it can't be attributed: nothing loaded, on an engine that can't name the event's workflow |
 
 ```json
 {
@@ -1374,7 +1374,7 @@ collapse into four notifications; `NukeHostDisconnectEvent` is library-generated
 | `node_name` | `str` | |
 | `parameter_name` | `str` | |
 | `value` | `dict` | Normalized value descriptor. Never a raw engine artifact. A value with no host form is not notified; `NukeGetParameterValuesRequest` reports it in `unavailable` |
-| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty only when work bound to no workflow arrives while several are loaded |
+| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty when it can't be attributed: nothing loaded, on an engine that can't name the event's workflow |
 
 ```json
 {
@@ -1440,7 +1440,7 @@ Node lists for progress tracking.
 | Field | Type | Notes |
 |---|---|---|
 | `involved_nodes` | `list[str]` | Nodes declared by an executing flow |
-| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty only when work bound to no workflow arrives while several are loaded |
+| `workflow_id` | `str` | The loaded workflow it is about, as `NukeLoadWorkflowResultSuccess.workflow_id` named it. Empty when it can't be attributed: nothing loaded, on an engine that can't name the event's workflow |
 
 ```json
 {
@@ -1628,8 +1628,19 @@ displaced and kept its socket.
 
 | Version | What a load does | A verb with no `workflow_id`, several loaded |
 |---|---|---|
-| 1 | Replaces whatever the host loaded | Cannot happen: a version 1 host holds at most one |
-| 2 | Replaces only an earlier load of the same name | Refused as ambiguous |
+| 1 | Replaces whatever the host loaded | Refused, telling the host to load the workflow it wants |
+| 2 | Replaces only an earlier load of the same name | Refused, telling the host to name one with `workflow_id` |
+
+A version 1 host holds at most one workflow of its own. It finds several only after taking the
+claim from a version 2 host that loaded them. Its load replaces them all, so that is how it
+recovers.
+
+**Version 2 needs an engine that tells listeners which workflow each execution event belongs to**
+(`current_execution_event_workflow_id` in `griptape_nodes.retained_mode.managers.event_manager`).
+Without that, an event relayed from a worker process can't be credited to the right one of
+several loaded workflows. On an older engine the library offers only version 1: a host that offers
+`[1, 2]` negotiates 1, and one that offers only `[2]` is refused. `supported_protocol_versions`
+on the connect reply says which versions this engine can serve.
 
 Version 2 also adds fields any version may read: `workflow_id` on the execution and
 parameter-value requests and on every notification, and `running_workflow_ids` on a claim refusal.

@@ -16,6 +16,7 @@ from griptape_nodes.retained_mode.events.execution_events import (
     CancelFlowResultSuccess,
     GetFlowStateRequest,
     GetFlowStateResultSuccess,
+    NodeErrorEvent,
     NodeStartProcessEvent,
     StartFlowRequest,
 )
@@ -54,6 +55,7 @@ from tests.unit.host_api_fakes import (
     ENGINE_NAME,
     ENGINE_VERSION,
     SHAPE,
+    EnvelopeWorkflow,
     FakeEngine,
     connect_multi_workflow_host,
     execute_responses,
@@ -103,12 +105,35 @@ class TestNegotiation:
         self, monkeypatch: pytest.MonkeyPatch, offered: list[int], negotiated: int
     ) -> None:
         use_engine(monkeypatch, {GetEngineVersionRequest: ENGINE_VERSION, GetEngineNameRequest: ENGINE_NAME})
+        EnvelopeWorkflow(monkeypatch)
 
         result = await handle_connect(NukeConnectRequest(client_protocol_versions=offered, client_name="Nuke shot_040"))
 
         assert isinstance(result, NukeConnectResultSuccess)
         assert result.protocol_version == negotiated
         assert host_claim.negotiated_version() == negotiated
+
+    async def test_an_engine_that_cannot_name_event_workflows_serves_version_1_to_a_multi_workflow_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Several loaded workflows need to know which one each event is from, so that engine offers version 1 only."""
+        use_engine(monkeypatch, {GetEngineVersionRequest: ENGINE_VERSION, GetEngineNameRequest: ENGINE_NAME})
+
+        result = await handle_connect(NukeConnectRequest(client_protocol_versions=[1, 2], client_name="Nuke shot_040"))
+
+        assert isinstance(result, NukeConnectResultSuccess)
+        assert (result.protocol_version, result.supported_protocol_versions) == (1, [1])
+
+    async def test_an_engine_that_cannot_name_event_workflows_refuses_a_version_2_only_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        use_engine(monkeypatch)
+
+        result = await handle_connect(NukeConnectRequest(client_protocol_versions=[2], client_name="Nuke shot_040"))
+
+        assert isinstance(result, NukeConnectResultFailure)
+        assert result.supported_protocol_versions == [1]
+        assert host_claim.held() is None
 
     def test_with_no_host_connected_requests_are_handled_as_version_1(self) -> None:
         assert host_claim.negotiated_version() == PROTOCOL_VERSION == 1
@@ -184,6 +209,33 @@ class TestMultiWorkflowLoad:
         assert _closes(engine) == []
 
 
+class TestVersion1HostAfterAMultiWorkflowHost:
+    """A version 1 host can't send workflow_id, so it is told to load, and a version 1 load replaces them all."""
+
+    async def test_it_is_told_to_load_rather_than_to_name_a_workflow(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _engine(monkeypatch)
+        connect_multi_workflow_host()
+        await _load_both()
+        host_claim.claim("Nuke shot_040", force=True, protocol_version=1)
+
+        result = await handle_get_execution_state(NukeGetExecutionStateRequest())
+
+        assert not result.succeeded()
+        assert "NukeLoadWorkflowRequest" in str(result.result_details)
+        assert "name one with workflow_id" not in str(result.result_details)
+
+    async def test_its_load_replaces_every_loaded_workflow(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = _engine(monkeypatch)
+        connect_multi_workflow_host()
+        await _load_both()
+        host_claim.claim("Nuke shot_040", force=True, protocol_version=1)
+
+        await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf0"))
+
+        assert [entry.name for entry in loaded_workflow.all_loaded()] == ["wf0"]
+        assert "wf1-open" in _closes(engine)
+
+
 class TestOneCopyPerName:
     """A request names a workflow by registry name, which picks out one copy only because a host holds one."""
 
@@ -233,7 +285,7 @@ class TestMultiWorkflowVerbs:
         result = await handler(request_payload)
 
         assert not result.succeeded()
-        assert loaded_workflow.AMBIGUOUS_REASON in str(result.result_details)
+        assert loaded_workflow.ambiguous_reason() in str(result.result_details)
         assert len(engine.requests) == before, "an ambiguous request must not reach the engine"
 
     async def test_two_loaded_workflows_run_at_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -305,6 +357,53 @@ class TestNotifications:
         ExecutionBridge()._on_node_start(NodeStartProcessEvent(node_name="Blur"))
 
         assert published[-1].workflow_id == ""
+
+
+class TestNotificationsOnAnEngineThatNamesEventWorkflows:
+    """The workflow comes from the envelope, so it is right for events a worker relays with nothing bound."""
+
+    @pytest.fixture
+    def published(self, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+        sent: list[Any] = []
+        monkeypatch.setattr(notify, "publish", sent.append)
+        return sent
+
+    @pytest.fixture
+    def envelope(self, monkeypatch: pytest.MonkeyPatch) -> EnvelopeWorkflow:
+        engine = use_engine(monkeypatch)
+        for name in ("wf0", "wf1"):
+            engine.open_workflows.open(f"{name}-open")
+            loaded_workflow.record(f"{name}-open", name, opened_by_host=True)
+        return EnvelopeWorkflow(monkeypatch)
+
+    def test_an_event_relayed_with_nothing_bound_names_its_workflow_while_several_are_loaded(
+        self, envelope: EnvelopeWorkflow, published: list[Any]
+    ) -> None:
+        envelope.current = "wf1-open"
+
+        ExecutionBridge()._on_node_start(NodeStartProcessEvent(node_name="Blur"))
+
+        assert published[-1].workflow_id == "wf1"
+
+    def test_an_event_from_a_workflow_the_host_did_not_load_never_reaches_the_bridge(
+        self, envelope: EnvelopeWorkflow
+    ) -> None:
+        envelope.current = "editor-tab"
+        reached: list[Any] = []
+
+        execution_bridge._for_host(reached.append)(NodeStartProcessEvent(node_name="Blur"))
+
+        assert reached == []
+
+    def test_a_node_error_counts_against_the_run_of_the_workflow_it_came_from(self, envelope: EnvelopeWorkflow) -> None:
+        bridge = ExecutionBridge()
+        envelope.current = "wf0-open"
+        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"))
+
+        wf0, wf1 = loaded_workflow.resolve("wf0"), loaded_workflow.resolve("wf1")
+        assert wf0 is not None
+        assert wf1 is not None
+        assert (wf0.outcome.node_error, wf1.outcome.node_error) == ("kaboom", "")
 
 
 class TestConnectRefusal:

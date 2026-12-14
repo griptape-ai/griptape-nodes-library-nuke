@@ -19,7 +19,7 @@ import pytest
 from griptape_nodes.node_library.library_registry import LibraryRegistry
 from griptape_nodes.retained_mode.engine import reset_root_engine
 
-from nuke_host_api import loaded_workflow, run_outcome
+from nuke_host_api import loaded_workflow
 
 from .fixtures.canary.canary_workflow_builder import PublishedBundle, publish_canary_bundle
 
@@ -32,7 +32,6 @@ def _reset_engine() -> None:
     reset_root_engine()
     loaded_workflow.forget_all()
     LibraryRegistry._clear()
-    run_outcome.clear_all()
 
 
 @pytest.fixture(autouse=True)

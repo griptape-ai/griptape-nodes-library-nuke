@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from contextlib import ExitStack
 
 from griptape_nodes.retained_mode.events.context_events import (
     CloseWorkflowRequest,
@@ -16,7 +15,7 @@ from griptape_nodes.retained_mode.events.workflow_events import (
     ImportWorkflowResultSuccess,
 )
 
-from nuke_host_api import engine, flow_run, host_claim, loaded_workflow, parameter_values, run_outcome, shape
+from nuke_host_api import engine, flow_run, host_claim, loaded_workflow, parameter_values, shape
 from nuke_host_api.dispatch import failure, verb
 from nuke_host_api.events import (
     NukeLoadWorkflowRequest,
@@ -51,6 +50,21 @@ async def handle_load_workflow(
             error=ValueError,
         )
 
+    # Held for the whole load, so a second load is refused rather than racing this one.
+    with flow_run.loading() as free:
+        if not free:
+            return failure(
+                NukeLoadWorkflowResultFailure,
+                attempted=f"to load '{request.workflow_id or request.file_path}'",
+                because="another load is in progress. Wait for it to finish, then retry.",
+                workflow_id=request.workflow_id,
+            )
+        return await _import_and_load(request)
+
+
+async def _import_and_load(
+    request: NukeLoadWorkflowRequest,
+) -> NukeLoadWorkflowResultSuccess | NukeLoadWorkflowResultFailure:
     if request.file_path:
         imported = await engine.request(ImportWorkflowRequest(file_path=request.file_path), ImportWorkflowResultSuccess)
         if imported.value is None:
@@ -66,20 +80,19 @@ async def handle_load_workflow(
     attempted = f"to load workflow '{workflow_id}'"
     replaced = _replaced_by(workflow_id)
 
-    # Held for the whole load so an execute cannot start on a graph being torn down.
-    with ExitStack() as reservations:
-        for previous in replaced:
-            reserved = reservations.enter_context(flow_run.reserve(previous.open_id))
-            if not reserved or await loaded_workflow.running(previous.open_id):
-                return failure(
-                    NukeLoadWorkflowResultFailure,
-                    attempted=attempted,
-                    because=(
-                        f"'{previous.name}' is executing or loading, and this load replaces it. "
-                        "Wait for it to finish, or cancel a run with NukeCancelExecutionRequest, then retry."
-                    ),
-                    workflow_id=request.workflow_id,
-                )
+    # Reserved for the rest of the load, so an execute cannot start on a graph being torn down.
+    with flow_run.reserve(*replaced) as reserved:
+        busy = [previous.name for previous in replaced if await loaded_workflow.running(previous)]
+        if not reserved or busy:
+            return failure(
+                NukeLoadWorkflowResultFailure,
+                attempted=attempted,
+                because=(
+                    "a workflow this load replaces is executing or loading. "
+                    "Wait for it to finish, or cancel a run with NukeCancelExecutionRequest, then retry."
+                ),
+                workflow_id=request.workflow_id,
+            )
         return await _load(workflow_id, attempted, replaced)
 
 
@@ -129,7 +142,6 @@ async def _load(
                 workflow_id=workflow_id,
             )
         loaded_workflow.forget(reloaded.open_id)
-        run_outcome.clear(reloaded.open_id)
 
     # Opened before any other workflow is closed, so a failed open leaves the host's previous
     # workflow loaded. A workflow already open in an editor tab comes back as it is.
@@ -162,16 +174,14 @@ async def _load(
             if reason is not None:
                 left_open.append(reason)
         loaded_workflow.forget(previous.open_id)
-        run_outcome.clear(previous.open_id)
 
-    loaded_workflow.record(open_id, workflow_id, opened_by_host=opened_by_host)
-    # A load replaces the graph a previous verdict described.
-    run_outcome.clear(open_id)
+    # A fresh record, so the previous graph's run state and verdict go with the old one.
+    loaded = loaded_workflow.record(open_id, workflow_id, opened_by_host=opened_by_host)
 
     declared_shape = shape.with_saved_defaults(
-        await loaded_workflow.declared_shape(open_id), shape.workflow_shape(entry)
+        await loaded_workflow.declared_shape(loaded), shape.workflow_shape(entry)
     )
-    with loaded_workflow.bound(open_id):
+    with loaded_workflow.bound(loaded):
         input_values, output_values, unavailable = await parameter_values.read_sections(
             declared_shape, list(PARAMETER_SECTIONS)
         )

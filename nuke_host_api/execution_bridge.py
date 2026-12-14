@@ -17,7 +17,6 @@ from griptape_nodes.retained_mode.events.execution_events import (
     ParameterValueUpdateEvent,
 )
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-from griptape_nodes.retained_mode.runtime.binding import bound_workflow
 
 from nuke_host_api import loaded_workflow, notify, run_outcome
 from nuke_host_api.events import (
@@ -37,27 +36,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger("griptape_nodes")
 
 
-def _emitting() -> loaded_workflow.LoadedWorkflow | None:
-    """Read from the emitting call stack's binding, because a callback cannot await a request."""
-    return loaded_workflow.emitted_by(getattr(bound_workflow.get(), "workflow_id", None))
-
-
-def _emitting_open_id() -> str:
-    """Empty keys a run the host cannot attribute, which then concludes as an editor run would."""
-    emitting = _emitting()
-    return emitting.open_id if emitting is not None else ""
-
-
-def current_workflow_id() -> str:
-    emitting = _emitting()
-    return emitting.name if emitting is not None else ""
+def _workflow() -> loaded_workflow.LoadedWorkflow:
+    """The host's workflow the event being dispatched belongs to, read in the callback that handles it."""
+    workflow = loaded_workflow.event_workflow()
+    # Only a callback called directly, as tests do, gets here for an event that is not the host's.
+    return workflow if workflow is not None else loaded_workflow.unattributed()
 
 
 def _for_host(callback: Callable[[Any], None]) -> Callable[[Any], None]:
     """Drop events from open workflows the host never loaded, such as an editor tab's run."""
 
     def filtered(event: Any) -> None:
-        if not loaded_workflow.emitted_elsewhere():
+        if loaded_workflow.event_workflow() is not None:
             callback(event)
 
     return filtered
@@ -119,9 +109,7 @@ class ExecutionBridge:
         notify.publish(payload)
 
     def _emit_node_state(self, node_name: str, state: str, detail: str = "") -> None:
-        self._emit(
-            NukeNodeStateEvent(node_name=node_name, state=state, detail=detail, workflow_id=current_workflow_id())
-        )
+        self._emit(NukeNodeStateEvent(node_name=node_name, state=state, detail=detail, workflow_id=_workflow().name))
 
     def _on_node_start(self, event: NodeStartProcessEvent) -> None:
         self._emit_node_state(event.node_name, NodeState.RUNNING)
@@ -131,14 +119,14 @@ class ExecutionBridge:
         self._emit_node_state(event.node_name, NodeState.RESOLVED)
 
     def _on_node_resolved(self, event: NodeResolvedEvent) -> None:
-        run_outcome.note_node_resolved(_emitting_open_id(), event.node_name)
+        run_outcome.note_node_resolved(_workflow().outcome, event.node_name)
         self._emit_node_state(event.node_name, NodeState.RESOLVED)
 
     def _on_node_unresolved(self, event: NodeUnresolvedEvent) -> None:
         self._emit_node_state(event.node_name, NodeState.UNRESOLVED)
 
     def _on_node_error(self, event: NodeErrorEvent) -> None:
-        run_outcome.note_node_error(_emitting_open_id(), event.error_message)
+        run_outcome.note_node_error(_workflow().outcome, event.error_message)
         self._emit_node_state(event.node_name, NodeState.FAILED, event.error_message)
 
     def _on_parameter_value(self, event: ParameterValueUpdateEvent) -> None:
@@ -156,26 +144,24 @@ class ExecutionBridge:
                 node_name=event.node_name,
                 parameter_name=event.parameter_name,
                 value=descriptor,
-                workflow_id=current_workflow_id(),
+                workflow_id=_workflow().name,
             )
         )
 
     def _on_involved_nodes(self, event: InvolvedNodesEvent) -> None:
-        self._emit(
-            NukeExecutionNodesEvent(involved_nodes=list(event.involved_nodes), workflow_id=current_workflow_id())
-        )
+        self._emit(NukeExecutionNodesEvent(involved_nodes=list(event.involved_nodes), workflow_id=_workflow().name))
 
     def _on_flow_resolved(self, event: ControlFlowResolvedEvent) -> None:
         """Carries no outcome, so an editor run's verdict rests on node errors seen since the last one."""
-        open_id = _emitting_open_id()
-        verdict = run_outcome.on_resolved(open_id, event.end_node_name, current_workflow_id())
+        workflow = _workflow()
+        verdict = run_outcome.on_resolved(workflow.outcome, event.end_node_name, workflow.name)
         if verdict is not None:
             self._emit(verdict)
 
     def _on_flow_cancelled(self, event: ControlFlowCancelledEvent) -> None:
         detail = str(event.result_details) if event.result_details else "Workflow cancelled."
-        open_id = _emitting_open_id()
-        verdict = run_outcome.on_cancelled(open_id, detail, current_workflow_id())
+        workflow = _workflow()
+        verdict = run_outcome.on_cancelled(workflow.outcome, detail, workflow.name)
         if verdict is not None:
             self._emit(verdict)
 

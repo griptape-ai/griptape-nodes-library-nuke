@@ -393,7 +393,7 @@ class NukeNodeStateEvent(AppPayload):
     state: str
     detail: str = ""
     # Which loaded workflow this is about, so a host tracking several can route it. Empty when
-    # the host has only ever loaded one, as every build before multi-workflow support did.
+    # it can't be attributed: nothing loaded, or an engine that can't name the event's workflow.
     workflow_id: str = ""
 
 
