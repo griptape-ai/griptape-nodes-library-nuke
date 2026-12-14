@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+# Assumed for a host that offers no versions, so it must stay the oldest one a plugin shipped with.
 PROTOCOL_VERSION = 1
 
+# Loads add to the host's loaded workflows instead of replacing them.
+MULTI_WORKFLOW_PROTOCOL_VERSION = 2
+
 # Oldest first; negotiation selects the highest mutual version.
-SUPPORTED_PROTOCOL_VERSIONS = (1,)
+SUPPORTED_PROTOCOL_VERSIONS = (1, 2)
 
 
 class Verb:

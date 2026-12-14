@@ -1,19 +1,33 @@
-"""The workflow the host's last load named, the only one host verbs act on while the engine has others open."""
+"""The workflows the host's loads named, the only ones host verbs act on while the engine has others open.
+
+A version 1 host holds at most one, because its loads replace; a multi-workflow host may hold
+several, one per registry name. Each record owns its run's state, so forgetting or reloading a
+workflow drops that state with it.
+"""
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
-from griptape_nodes.retained_mode.runtime.binding import bound_workflow
-
-from nuke_host_api import engine
+from nuke_host_api import engine, host_claim, run_outcome
+from nuke_host_api.protocol import MULTI_WORKFLOW_PROTOCOL_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from griptape_nodes.retained_mode.runtime.workflow_runtime import WorkflowRuntime
+
+
+@dataclass
+class RunSlot:
+    """The host's run of one loaded workflow: the detached start, its reservation, and the cancels in flight."""
+
+    task: asyncio.Task[None] | None = None
+    reserved: bool = False
+    cancels: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -24,40 +38,104 @@ class LoadedWorkflow:
     name: str
     # False for a workflow the host found open, such as an editor tab, which the host never closes.
     opened_by_host: bool
+    run: RunSlot = field(default_factory=RunSlot, compare=False, repr=False)
+    outcome: run_outcome.RunOutcome = field(default_factory=run_outcome.RunOutcome, compare=False, repr=False)
 
 
-_LOADED: LoadedWorkflow | None = None
+class AmbiguousWorkflowError(Exception):
+    """More than one workflow is loaded and the caller named none."""
 
 
-def record(open_id: str, name: str, *, opened_by_host: bool) -> None:
-    global _LOADED  # noqa: PLW0603
-    _LOADED = LoadedWorkflow(open_id=open_id, name=name, opened_by_host=opened_by_host)
+# Keyed by open_id, since that is what identifies one loaded copy even when two loads share a name.
+_LOADED: dict[str, LoadedWorkflow] = {}
+
+# What an execution event belongs to when an engine without the accessor emits it bound to nothing.
+# That engine serves only version 1, which holds at most one workflow, so this stands in for the
+# single slot that tracked such events before several workflows could be loaded.
+_UNATTRIBUTED = LoadedWorkflow(open_id="", name="", opened_by_host=False)
 
 
-def forget() -> None:
-    global _LOADED  # noqa: PLW0603
-    _LOADED = None
+def record(open_id: str, name: str, *, opened_by_host: bool) -> LoadedWorkflow:
+    loaded = LoadedWorkflow(open_id=open_id, name=name, opened_by_host=opened_by_host)
+    _LOADED[open_id] = loaded
+    return loaded
 
 
-def current() -> LoadedWorkflow | None:
-    """The host's workflow, or None when it loaded none or the workflow was closed elsewhere."""
-    if _LOADED is None or engine.open_workflow(_LOADED.open_id) is None:
+def forget(open_id: str) -> None:
+    _LOADED.pop(open_id, None)
+
+
+def forget_all() -> None:
+    global _UNATTRIBUTED  # noqa: PLW0603
+    _LOADED.clear()
+    _UNATTRIBUTED = LoadedWorkflow(open_id="", name="", opened_by_host=False)
+
+
+def unattributed() -> LoadedWorkflow:
+    return _UNATTRIBUTED
+
+
+def all_loaded() -> list[LoadedWorkflow]:
+    """Every workflow the host has loaded that is still open elsewhere, dropping ones closed out from under it."""
+    return [loaded for loaded in _LOADED.values() if engine.open_workflow(loaded.open_id) is not None]
+
+
+def resolve(workflow_id: str = "") -> LoadedWorkflow | None:
+    """The loaded workflow a request's ``workflow_id`` names, or, with none given, the one loaded workflow.
+
+    Raises ``AmbiguousWorkflowError`` when none is named and several are loaded. Returns None when
+    the named workflow is not loaded, or was closed elsewhere, and when the host loaded none.
+    """
+    if workflow_id:
+        # A request names a workflow by its registry name, which picks out one loaded workflow only
+        # because a host holds one copy per name: loading a name again reloads it. Two copies of one
+        # template, such as one per shot, would share a name, and need a per-copy id in the load
+        # result for requests and notifications to tell them apart.
+        return next((loaded for loaded in all_loaded() if loaded.name == workflow_id), None)
+    loaded = all_loaded()
+    if len(loaded) > 1:
+        raise AmbiguousWorkflowError(ambiguous_reason())
+    return loaded[0] if loaded else None
+
+
+def ambiguous_reason() -> str:
+    if host_claim.negotiated_version() >= MULTI_WORKFLOW_PROTOCOL_VERSION:
+        return "more than one workflow is loaded, so the request must name one with workflow_id."
+    # Only a host on a later version can have loaded several; this one cannot name one, but its
+    # load replaces them all.
+    return (
+        "a host on a later protocol version loaded more than one workflow. "
+        "Load the one you want with NukeLoadWorkflowRequest, which replaces them."
+    )
+
+
+def not_loaded_reason(workflow_id: str) -> str:
+    loaded = all_loaded()
+    if workflow_id and loaded:
+        names = " or ".join(f"'{entry.name}'" for entry in loaded)
+        return f"the engine has {names} loaded, not '{workflow_id}'. Load it with NukeLoadWorkflowRequest first."
+    return "no workflow is loaded. Load one with NukeLoadWorkflowRequest."
+
+
+def event_workflow() -> LoadedWorkflow | None:
+    """The loaded workflow the execution event being dispatched belongs to, or None when it is not the host's.
+
+    Read it in the listener callback. An engine without the accessor names no workflow for work bound
+    to none, which belongs to the lone loaded workflow, or with none loaded to ``_UNATTRIBUTED``.
+    """
+    workflow_id = engine.event_workflow_id()
+    if workflow_id:
+        return _LOADED.get(workflow_id)
+    if engine.names_event_workflows():
         return None
-    return _LOADED
-
-
-def workflow_id() -> str:
-    """The host's workflow by registry name, else empty."""
-    loaded = current()
-    if loaded is None:
-        return ""
-    return loaded.name
+    loaded = all_loaded()
+    return loaded[0] if len(loaded) == 1 else _UNATTRIBUTED
 
 
 @contextmanager
-def bound() -> Iterator[None]:
-    """Name the host's workflow on every request in the block. With none loaded, name none."""
-    runtime = _runtime()
+def bound(loaded: LoadedWorkflow | None = None) -> Iterator[None]:
+    """Name the workflow, or the one loaded workflow, on every request in the block. With none, name none."""
+    runtime = _runtime(loaded)
     if runtime is None:
         yield
         return
@@ -65,44 +143,40 @@ def bound() -> Iterator[None]:
         yield
 
 
-async def flow_name() -> str | None:
-    """The host's workflow's top-level flow, or None when the host loaded none."""
-    if _runtime() is None:
+async def flow_name(loaded: LoadedWorkflow) -> str | None:
+    """The workflow's top-level flow, or None when it was closed elsewhere."""
+    if _runtime(loaded) is None:
         return None
-    with bound():
+    with bound(loaded):
         return await engine.top_level_flow_name()
 
 
-async def declared_shape() -> dict:
-    """Read from the graph, not the registry's last-saved shape, so unsaved edits count; empty with none loaded or no Start or End node."""
-    loaded = current()
-    if loaded is None:
+async def declared_shape(loaded: LoadedWorkflow) -> dict:
+    """Read from the graph, not the registry's last-saved shape, so unsaved edits count; empty with no Start or End node."""
+    if _runtime(loaded) is None:
         return {}
-    with bound():
+    with bound(loaded):
         attempt = await engine.workflow_shape(loaded.name)
     if attempt.value is None:
         return {}
     return attempt.value.workflow_shape.model_dump()
 
 
-async def running() -> bool:
-    """Whether the host's workflow is running. False when the host loaded none."""
-    if _runtime() is None:
+async def running(loaded: LoadedWorkflow) -> bool:
+    """Whether the engine is running the workflow. False when it was closed elsewhere."""
+    if _runtime(loaded) is None:
         return False
-    with bound():
+    with bound(loaded):
         return await engine.is_running()
 
 
-def emitted_elsewhere() -> bool:
-    """True when the emitting work is bound to an open workflow other than the host's."""
-    emitter = getattr(bound_workflow.get(), "workflow_id", None)
-    if emitter is None:
-        return False
-    loaded = current()
-    return loaded is None or emitter != loaded.open_id
-
-
-def _runtime() -> WorkflowRuntime | None:
-    if _LOADED is None:
+def _runtime(loaded: LoadedWorkflow | None) -> WorkflowRuntime | None:
+    """Never raises: with several loaded and none named there is no one workflow, and handlers report that themselves."""
+    if loaded is None:
+        try:
+            loaded = resolve()
+        except AmbiguousWorkflowError:
+            return None
+    if loaded is None:
         return None
-    return engine.open_workflow(_LOADED.open_id)
+    return engine.open_workflow(loaded.open_id)

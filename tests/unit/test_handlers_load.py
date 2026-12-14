@@ -66,20 +66,27 @@ class TestLoadWorkflow:
 
     async def test_a_load_forgets_the_previous_graphs_verdict(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Reloading the same id still discards the graph the verdict described."""
-        run_outcome.conclude("wf1 broke", "wf1")
-        use_engine(monkeypatch, load_responses())
+        use_engine(monkeypatch, load_responses(), loaded="wf1")
+        earlier = loaded_workflow.resolve("wf1")
+        assert earlier is not None
+        run_outcome.conclude(earlier.outcome, "wf1 broke", "wf1")
 
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
-        assert run_outcome.last("wf1") is None
+        reloaded = loaded_workflow.resolve("wf1")
+        assert reloaded is not None
+        assert run_outcome.last(reloaded.outcome) is None
 
     async def test_an_execute_cannot_start_while_a_load_is_in_flight(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        use_engine(monkeypatch, load_responses())
+        """The workflow a load replaces is reserved for the whole load, so an execute of it is refused."""
+        use_engine(monkeypatch, load_responses(), loaded="wf0")
+        previous = loaded_workflow.resolve("wf0")
+        assert previous is not None
         held: list[bool] = []
         lookup = engine.lookup_workflow
 
         async def spy(workflow_id: str) -> engine.WorkflowLookup:
-            with flow_run.reserve() as reserved:
+            with flow_run.reserve(previous) as reserved:
                 held.append(not reserved)
             return await lookup(workflow_id)
 
@@ -88,7 +95,7 @@ class TestLoadWorkflow:
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
         assert held == [True]
-        assert flow_run.pending() is False
+        assert flow_run.pending(previous) is False
 
     async def test_declared_parameters_match_what_describe_publishes(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A host must not have to call describe as well, nor learn a second descriptor shape."""
@@ -283,7 +290,7 @@ class TestLoadWorkflow:
         assert result.engine_state_cleared is False
         assert "library missing" in str(result.result_details)
         assert engine.open_workflows.find("wf0-open") is not None
-        loaded = loaded_workflow.current()
+        loaded = loaded_workflow.resolve()
         assert loaded is not None
         assert loaded.name == "wf0"
 
