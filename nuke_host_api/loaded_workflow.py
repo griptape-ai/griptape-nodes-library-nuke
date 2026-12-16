@@ -49,9 +49,9 @@ class AmbiguousWorkflowError(Exception):
 # Keyed by open_id, since that is what identifies one loaded copy even when two loads share a name.
 _LOADED: dict[str, LoadedWorkflow] = {}
 
-# What an execution event belongs to when an engine without the accessor emits it bound to nothing.
-# That engine serves only version 1, which holds at most one workflow, so this stands in for the
-# single slot that tracked such events before several workflows could be loaded.
+# What an execution event belongs to when an engine that can't name its workflow emits it bound to
+# nothing. That engine serves only version 1, which holds at most one workflow, so this stands in
+# for the single slot that tracked such events before several workflows could be loaded.
 _UNATTRIBUTED = LoadedWorkflow(open_id="", name="", opened_by_host=False)
 
 
@@ -117,17 +117,22 @@ def not_loaded_reason(workflow_id: str) -> str:
     return "no workflow is loaded. Load one with NukeLoadWorkflowRequest."
 
 
-def event_workflow() -> LoadedWorkflow | None:
-    """The loaded workflow the execution event being dispatched belongs to, or None when it is not the host's.
+def named_by_event(workflow_id: str | None) -> LoadedWorkflow | None:
+    """The loaded workflow an execution event names, or None when the event is not the host's."""
+    if not workflow_id:
+        return None
+    return _LOADED.get(workflow_id)
 
-    Read it in the listener callback. An engine without the accessor names no workflow for work bound
-    to none, which belongs to the lone loaded workflow, or with none loaded to ``_UNATTRIBUTED``.
+
+def bound_to_event() -> LoadedWorkflow | None:
+    """The loaded workflow an execution event belongs to, on an engine that can't name it.
+
+    Read from the binding in the listener callback. Work bound to no workflow belongs to the lone
+    loaded workflow, or with none loaded to ``_UNATTRIBUTED``.
     """
-    workflow_id = engine.event_workflow_id()
+    workflow_id = engine.bound_workflow_id()
     if workflow_id:
         return _LOADED.get(workflow_id)
-    if engine.names_event_workflows():
-        return None
     loaded = all_loaded()
     return loaded[0] if len(loaded) == 1 else _UNATTRIBUTED
 

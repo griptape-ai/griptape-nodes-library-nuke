@@ -37,7 +37,7 @@ from nuke_host_api.protocol import ExecutionState, NodeState, ValueType
 from nuke_host_api.value_types import CONTROL_PARAM_TYPE
 from nuke_nodes import nuke_library_advanced
 from nuke_nodes.nuke_library_advanced import NukeLibraryAdvanced
-from tests.unit.host_api_fakes import FakeWorkflow, use_engine
+from tests.unit.host_api_fakes import FakeWorkflow, names_event_workflows, use_engine
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -49,9 +49,13 @@ class FakeEventManager:
     def __init__(self) -> None:
         self.listeners: dict[type, set] = {}
         self.emitted: list[Any] = []
+        self.with_workflow_id: dict[Any, bool] = {}
 
-    def add_listener_to_execution_event(self, event_type: type, callback: Any) -> None:
+    def add_listener_to_execution_event(
+        self, event_type: type, callback: Any, *, with_workflow_id: bool = False
+    ) -> None:
         self.listeners.setdefault(event_type, set()).add(callback)
+        self.with_workflow_id[callback] = with_workflow_id
 
     def remove_listener_for_execution_event(self, event_type: type, callback: Any) -> None:
         self.listeners.get(event_type, set()).discard(callback)
@@ -211,7 +215,7 @@ class TestTranslation:
     def test_node_start_becomes_running(self, event_manager: FakeEventManager) -> None:
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_node_start(NodeStartProcessEvent(node_name="Blur"))
+        bridge._on_node_start(NodeStartProcessEvent(node_name="Blur"), loaded_workflow.unattributed())
         payload = event_manager.payloads()[-1]
         assert isinstance(payload, NukeNodeStateEvent)
         assert payload.node_name == "Blur"
@@ -220,7 +224,7 @@ class TestTranslation:
     def test_node_error_carries_the_message(self, event_manager: FakeEventManager) -> None:
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"))
+        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"), loaded_workflow.unattributed())
         payload = event_manager.payloads()[-1]
         assert payload.state == NodeState.FAILED
         assert payload.detail == "kaboom"
@@ -235,7 +239,8 @@ class TestTranslation:
                 parameter_name="image",
                 data_type="ImageUrlArtifact",
                 value=ImageUrlArtifact("/workspace/outputs/a.png"),
-            )
+            ),
+            loaded_workflow.unattributed(),
         )
         payload = event_manager.payloads()[-1]
         assert isinstance(payload, NukeParameterValueEvent)
@@ -258,7 +263,8 @@ class TestTranslation:
                 parameter_name="image",
                 data_type="ImageUrlArtifact",
                 value=ImageUrlArtifact("https://cdn.example.com/a.png"),
-            )
+            ),
+            loaded_workflow.unattributed(),
         )
         assert len(event_manager.payloads()) == before
 
@@ -279,7 +285,8 @@ class TestTranslation:
                 parameter_name="exec_in",
                 data_type=CONTROL_PARAM_TYPE,
                 value=None,
-            )
+            ),
+            loaded_workflow.unattributed(),
         )
         assert len(event_manager.payloads()) == before, "execution wiring must not reach a host"
 
@@ -288,7 +295,8 @@ class TestTranslation:
         bridge = ExecutionBridge()
         bridge.install()
         bridge._on_flow_resolved(
-            ControlFlowResolvedEvent(end_node_name="Execute Python_1", parameter_output_values={"x": 1})
+            ControlFlowResolvedEvent(end_node_name="Execute Python_1", parameter_output_values={"x": 1}),
+            loaded_workflow.unattributed(),
         )
         verdicts = [p for p in event_manager.payloads() if isinstance(p, NukeExecutionStateEvent)]
         assert len(verdicts) == 1
@@ -299,8 +307,10 @@ class TestTranslation:
     def test_an_editor_run_with_a_node_error_fails_with_its_message(self, event_manager: FakeEventManager) -> None:
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"))
-        bridge._on_flow_resolved(ControlFlowResolvedEvent(end_node_name="Blur", parameter_output_values={}))
+        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"), loaded_workflow.unattributed())
+        bridge._on_flow_resolved(
+            ControlFlowResolvedEvent(end_node_name="Blur", parameter_output_values={}), loaded_workflow.unattributed()
+        )
         verdicts = [p for p in event_manager.payloads() if isinstance(p, NukeExecutionStateEvent)]
         assert [v.state for v in verdicts] == [ExecutionState.FAILED]
         assert verdicts[0].detail == "kaboom"
@@ -308,15 +318,21 @@ class TestTranslation:
     def test_a_node_error_does_not_outlive_its_runs_verdict(self, event_manager: FakeEventManager) -> None:
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"))
-        bridge._on_flow_resolved(ControlFlowResolvedEvent(end_node_name="Blur", parameter_output_values={}))
-        bridge._on_flow_resolved(ControlFlowResolvedEvent(end_node_name="Blur", parameter_output_values={}))
+        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"), loaded_workflow.unattributed())
+        bridge._on_flow_resolved(
+            ControlFlowResolvedEvent(end_node_name="Blur", parameter_output_values={}), loaded_workflow.unattributed()
+        )
+        bridge._on_flow_resolved(
+            ControlFlowResolvedEvent(end_node_name="Blur", parameter_output_values={}), loaded_workflow.unattributed()
+        )
         assert event_manager.payloads()[-1].state == ExecutionState.SUCCEEDED
 
     def test_an_editor_cancel_reports_cancelled(self, event_manager: FakeEventManager) -> None:
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_flow_cancelled(ControlFlowCancelledEvent(result_details="user stopped it"))
+        bridge._on_flow_cancelled(
+            ControlFlowCancelledEvent(result_details="user stopped it"), loaded_workflow.unattributed()
+        )
         payload = event_manager.payloads()[-1]
         assert payload.state == ExecutionState.CANCELLED
         assert "user stopped it" in payload.detail
@@ -326,8 +342,10 @@ class TestTranslation:
         bridge = ExecutionBridge()
         bridge.install()
         run_outcome.begin_host_run(loaded_workflow.unattributed().outcome, frozenset())
-        bridge._on_flow_resolved(ControlFlowResolvedEvent(end_node_name="End", parameter_output_values={}))
-        bridge._on_flow_cancelled(ControlFlowCancelledEvent())
+        bridge._on_flow_resolved(
+            ControlFlowResolvedEvent(end_node_name="End", parameter_output_values={}), loaded_workflow.unattributed()
+        )
+        bridge._on_flow_cancelled(ControlFlowCancelledEvent(), loaded_workflow.unattributed())
         assert not any(isinstance(p, NukeExecutionStateEvent) for p in event_manager.payloads())
         assert run_outcome.conclude(loaded_workflow.unattributed().outcome, None, "").state == ExecutionState.CANCELLED
 
@@ -338,14 +356,17 @@ class TestTranslation:
         bridge.install()
         run_outcome.begin_host_run(loaded_workflow.unattributed().outcome, frozenset({"End Flow"}))
         bridge._on_node_resolved(
-            NodeResolvedEvent(node_name="End Flow", parameter_output_values={}, node_type="NukeEndFlow")
+            NodeResolvedEvent(node_name="End Flow", parameter_output_values={}, node_type="NukeEndFlow"),
+            loaded_workflow.unattributed(),
         )
         assert run_outcome.conclude(loaded_workflow.unattributed().outcome, None, "").state == ExecutionState.SUCCEEDED
 
     def test_involved_nodes_are_forwarded_as_the_progress_denominator(self, event_manager: FakeEventManager) -> None:
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_involved_nodes(InvolvedNodesEvent(involved_nodes=["Start Flow", "Blur", "End Flow"]))
+        bridge._on_involved_nodes(
+            InvolvedNodesEvent(involved_nodes=["Start Flow", "Blur", "End Flow"]), loaded_workflow.unattributed()
+        )
         payload = event_manager.payloads()[-1]
         assert isinstance(payload, NukeExecutionNodesEvent)
         assert payload.involved_nodes == ["Start Flow", "Blur", "End Flow"]
@@ -353,7 +374,7 @@ class TestTranslation:
     def test_involved_nodes_forwards_an_empty_set_too(self, event_manager: FakeEventManager) -> None:
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_involved_nodes(InvolvedNodesEvent(involved_nodes=[]))
+        bridge._on_involved_nodes(InvolvedNodesEvent(involved_nodes=[]), loaded_workflow.unattributed())
         payload = event_manager.payloads()[-1]
         assert isinstance(payload, NukeExecutionNodesEvent)
         assert payload.involved_nodes == []
@@ -365,14 +386,20 @@ class TestTranslation:
         """
         bridge = ExecutionBridge()
         bridge.install()
-        bridge._on_node_start(NodeStartProcessEvent(node_name="Blur"))
+        bridge._on_node_start(NodeStartProcessEvent(node_name="Blur"), loaded_workflow.unattributed())
         assert all(isinstance(event, AppEvent) for event in event_manager.emitted)
 
 
-def _deliver(event_manager: FakeEventManager, event: Any) -> None:
-    """Fan an event out to the installed listeners, as the engine's event manager does."""
+def _deliver(event_manager: FakeEventManager, event: Any, workflow_id: str | None = None) -> None:
+    """Fan an event out to the installed listeners, as the engine's event manager does.
+
+    A listener that asked is called with ``workflow_id``, the open workflow the event's envelope names.
+    """
     for listener in list(event_manager.listeners.get(type(event), ())):
-        listener(event)
+        if event_manager.with_workflow_id[listener]:
+            listener(event, workflow_id)
+        else:
+            listener(event)
 
 
 class TestOtherOpenWorkflows:
@@ -429,8 +456,79 @@ class TestOtherOpenWorkflows:
         bridge = ExecutionBridge()
         bridge.install()
 
-        bridge._on_flow_resolved(ControlFlowResolvedEvent(end_node_name="End", parameter_output_values={}))
+        bridge._on_flow_resolved(
+            ControlFlowResolvedEvent(end_node_name="End", parameter_output_values={}), loaded_workflow.unattributed()
+        )
 
         verdict = event_manager.payloads()[-1]
         assert isinstance(verdict, NukeExecutionStateEvent)
         assert verdict.state == ExecutionState.SUCCEEDED
+
+
+class TestOnAnEngineThatNamesEventWorkflows:
+    """The bridge asks to be called with each event's workflow, so the binding no longer matters."""
+
+    @pytest.fixture(autouse=True)
+    def _engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        names_event_workflows(monkeypatch)
+        fake = use_engine(monkeypatch)
+        for name in ("wf0", "wf1"):
+            fake.open_workflows.open(f"{name}-open")
+            loaded_workflow.record(f"{name}-open", name, opened_by_host=True)
+
+    def test_install_asks_for_the_workflow_id_on_every_listener(self, event_manager: FakeEventManager) -> None:
+        ExecutionBridge().install()
+
+        assert event_manager.with_workflow_id
+        assert all(event_manager.with_workflow_id.values())
+
+    def test_an_event_relayed_with_nothing_bound_names_its_workflow_while_several_are_loaded(
+        self, event_manager: FakeEventManager
+    ) -> None:
+        ExecutionBridge().install()
+
+        _deliver(event_manager, NodeStartProcessEvent(node_name="Blur"), "wf1-open")
+
+        assert [(p.node_name, p.workflow_id) for p in event_manager.payloads()] == [("Blur", "wf1")]
+
+    def test_the_binding_is_ignored_when_the_event_names_another_workflow(
+        self, event_manager: FakeEventManager
+    ) -> None:
+        ExecutionBridge().install()
+
+        token = bound_workflow.set(FakeWorkflow("wf1-open"))  # type: ignore[arg-type]
+        try:
+            _deliver(event_manager, NodeStartProcessEvent(node_name="Blur"), "editor-tab")
+        finally:
+            bound_workflow.reset(token)
+
+        assert event_manager.payloads() == []
+
+    def test_an_event_that_belongs_to_no_workflow_does_not_reach_the_host(
+        self, event_manager: FakeEventManager
+    ) -> None:
+        ExecutionBridge().install()
+
+        _deliver(event_manager, NodeStartProcessEvent(node_name="Blur"), None)
+
+        assert event_manager.payloads() == []
+
+    def test_a_node_error_counts_against_the_run_of_the_workflow_it_came_from(
+        self, event_manager: FakeEventManager
+    ) -> None:
+        ExecutionBridge().install()
+
+        _deliver(event_manager, NodeErrorEvent(node_name="Blur", error_message="kaboom"), "wf0-open")
+
+        wf0, wf1 = loaded_workflow.resolve("wf0"), loaded_workflow.resolve("wf1")
+        assert wf0 is not None
+        assert wf1 is not None
+        assert (wf0.outcome.node_error, wf1.outcome.node_error) == ("kaboom", "")
+
+
+class TestOnAnEngineThatCannotNameEventWorkflows:
+    def test_install_registers_listeners_the_way_that_engine_accepts(self, event_manager: FakeEventManager) -> None:
+        ExecutionBridge().install()
+
+        assert event_manager.with_workflow_id
+        assert not any(event_manager.with_workflow_id.values())

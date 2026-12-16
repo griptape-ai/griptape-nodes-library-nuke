@@ -1636,7 +1636,7 @@ claim from a version 2 host that loaded them. Its load replaces them all, so tha
 recovers.
 
 **Version 2 needs an engine that tells listeners which workflow each execution event belongs to**
-(`current_execution_event_workflow_id` in `griptape_nodes.retained_mode.managers.event_manager`).
+(`add_listener_to_execution_event` accepts `with_workflow_id`).
 Without that, an event relayed from a worker process can't be credited to the right one of
 several loaded workflows. On an older engine the library offers only version 1: a host that offers
 `[1, 2]` negotiates 1, and one that offers only `[2]` is refused. `supported_protocol_versions`

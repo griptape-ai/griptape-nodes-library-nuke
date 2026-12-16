@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,18 +36,17 @@ from griptape_nodes.retained_mode.events.workflow_events import (
     ListAllWorkflowsResultSuccess,
 )
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
-from griptape_nodes.retained_mode.managers import event_manager as _event_manager
+from griptape_nodes.retained_mode.managers.event_manager import EventManager
 from griptape_nodes.retained_mode.runtime.binding import bound_workflow
 
 from nuke_host_api.protocol import MULTI_WORKFLOW_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 
-# None on engines before the accessor existed; they are still supported, at protocol version 1.
-_envelope_workflow_id: Callable[[], str | None] | None = getattr(
-    _event_manager, "current_execution_event_workflow_id", None
+# False on engines before listeners could ask for it; they are still supported, at protocol version 1.
+_NAMES_EVENT_WORKFLOWS = (
+    "with_workflow_id" in inspect.signature(EventManager.add_listener_to_execution_event).parameters
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from contextlib import AbstractContextManager
 
     from griptape_nodes.retained_mode.runtime.workflow_runtime import WorkflowRuntime
@@ -236,8 +236,8 @@ async def any_workflow_running() -> bool:
 
 
 def names_event_workflows() -> bool:
-    """Whether the engine tells a listener which workflow each execution event belongs to."""
-    return _envelope_workflow_id is not None
+    """Whether a listener can ask the engine which workflow each execution event belongs to."""
+    return _NAMES_EVENT_WORKFLOWS
 
 
 def offered_protocol_versions() -> tuple[int, ...]:
@@ -247,12 +247,6 @@ def offered_protocol_versions() -> tuple[int, ...]:
     return tuple(version for version in SUPPORTED_PROTOCOL_VERSIONS if version < MULTI_WORKFLOW_PROTOCOL_VERSION)
 
 
-def event_workflow_id() -> str | None:
-    """The open workflow of the execution event being handed to listeners. Read it in the listener callback.
-
-    Without the engine's accessor this falls back to the workflow bound on the emitting call stack,
-    which an event a worker relays does not have.
-    """
-    if _envelope_workflow_id is not None:
-        return _envelope_workflow_id()
+def bound_workflow_id() -> str | None:
+    """The open workflow bound on this call stack, which an event a worker relays does not have."""
     return getattr(bound_workflow.get(), "workflow_id", None)

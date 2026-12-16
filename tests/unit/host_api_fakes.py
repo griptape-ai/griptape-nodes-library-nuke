@@ -313,9 +313,6 @@ def connect_multi_workflow_host() -> None:
     host_claim.claim("multi-workflow test host", protocol_version=MULTI_WORKFLOW_PROTOCOL_VERSION)
 
 
-class EnvelopeWorkflow:
-    """Stands in for an engine whose listeners can read each event's workflow, set as `current`."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.current: str | None = None
-        monkeypatch.setattr(engine, "_envelope_workflow_id", lambda: self.current)
+def names_event_workflows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand in for an engine whose listeners can ask which workflow each execution event belongs to."""
+    monkeypatch.setattr(engine, "_NAMES_EVENT_WORKFLOWS", True)

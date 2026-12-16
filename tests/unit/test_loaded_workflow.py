@@ -37,7 +37,7 @@ from nuke_host_api.events import (
 )
 from nuke_host_api.handlers import handle_execute_workflow, handle_get_parameter_values, handle_load_workflow
 from tests.detached_run import settled
-from tests.unit.host_api_fakes import EnvelopeWorkflow, FakeEngine, execute_responses, load_responses, use_engine
+from tests.unit.host_api_fakes import FakeEngine, execute_responses, load_responses, use_engine
 
 
 @pytest.fixture
@@ -249,7 +249,7 @@ class TestVerbs:
         assert engine.requests == []
 
 
-class TestEventWorkflowWithoutTheEngineAccessor:
+class TestWorkflowBoundToAnEvent:
     """An engine that can't name an event's workflow is read from the binding, as before several could be loaded."""
 
     def test_another_workflows_work_is_not_the_hosts_before_the_host_loads(
@@ -257,27 +257,34 @@ class TestEventWorkflowWithoutTheEngineAccessor:
     ) -> None:
         engine = use_engine(monkeypatch)
         with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
-            assert loaded_workflow.event_workflow() is None
+            assert loaded_workflow.bound_to_event() is None
 
     def test_another_workflows_work_is_not_the_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
         engine = use_engine(monkeypatch, loaded="wf1")
         with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
-            assert loaded_workflow.event_workflow() is None
+            assert loaded_workflow.bound_to_event() is None
 
     def test_the_hosts_own_work_is_its_workflow(self, monkeypatch: pytest.MonkeyPatch) -> None:
         engine = use_engine(monkeypatch, loaded="wf1")
         with engine.bind_workflow(engine.open_workflows.find("wf1-open")):
-            assert loaded_workflow.event_workflow() == loaded_workflow.resolve("wf1")
+            assert loaded_workflow.bound_to_event() == loaded_workflow.resolve("wf1")
 
     def test_unbound_work_belongs_to_the_lone_loaded_workflow(self, monkeypatch: pytest.MonkeyPatch) -> None:
         use_engine(monkeypatch, loaded="wf1")
-        assert loaded_workflow.event_workflow() == loaded_workflow.resolve("wf1")
+        assert loaded_workflow.bound_to_event() == loaded_workflow.resolve("wf1")
 
     def test_unbound_work_with_nothing_loaded_is_unattributed_not_dropped(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         use_engine(monkeypatch)
-        assert loaded_workflow.event_workflow() is loaded_workflow.unattributed()
+        assert loaded_workflow.bound_to_event() is loaded_workflow.unattributed()
+
+    def test_unbound_work_with_several_loaded_is_unattributed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = use_engine(monkeypatch, loaded="wf1")
+        engine.open_workflows.open("wf0-open")
+        loaded_workflow.record("wf0-open", "wf0", opened_by_host=True)
+
+        assert loaded_workflow.bound_to_event() is loaded_workflow.unattributed()
 
     def test_another_workflows_work_is_not_the_hosts_once_the_hosts_workflow_closes(
         self, monkeypatch: pytest.MonkeyPatch
@@ -285,33 +292,23 @@ class TestEventWorkflowWithoutTheEngineAccessor:
         engine = use_engine(monkeypatch)
         loaded_workflow.record("closed-in-editor", "wf0", opened_by_host=True)
         with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
-            assert loaded_workflow.event_workflow() is None
+            assert loaded_workflow.bound_to_event() is None
 
 
-class TestEventWorkflowWithTheEngineAccessor:
-    """The envelope names the workflow, so the binding no longer matters."""
+class TestWorkflowNamedByAnEvent:
+    """An engine that names each event's workflow hands the id over, so the binding does not matter."""
 
-    def test_a_relayed_event_naming_the_hosts_workflow_is_its_with_nothing_bound(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_the_hosts_workflow_is_found_by_the_id_the_event_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
         use_engine(monkeypatch, loaded="wf1")
-        envelope = EnvelopeWorkflow(monkeypatch)
-        envelope.current = "wf1-open"
 
-        assert loaded_workflow.event_workflow() == loaded_workflow.resolve("wf1")
+        assert loaded_workflow.named_by_event("wf1-open") == loaded_workflow.resolve("wf1")
 
-    def test_an_event_naming_another_workflow_is_not_the_hosts_even_when_the_hosts_is_bound(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        engine = use_engine(monkeypatch, loaded="wf1")
-        envelope = EnvelopeWorkflow(monkeypatch)
-        envelope.current = "editor-tab"
+    def test_an_event_naming_another_workflow_is_not_the_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        use_engine(monkeypatch, loaded="wf1")
 
-        with engine.bind_workflow(engine.open_workflows.find("wf1-open")):
-            assert loaded_workflow.event_workflow() is None
+        assert loaded_workflow.named_by_event("editor-tab") is None
 
     def test_an_event_that_belongs_to_no_workflow_is_not_the_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
         use_engine(monkeypatch, loaded="wf1")
-        EnvelopeWorkflow(monkeypatch)
 
-        assert loaded_workflow.event_workflow() is None
+        assert loaded_workflow.named_by_event(None) is None

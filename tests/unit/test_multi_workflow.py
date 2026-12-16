@@ -16,13 +16,11 @@ from griptape_nodes.retained_mode.events.execution_events import (
     CancelFlowResultSuccess,
     GetFlowStateRequest,
     GetFlowStateResultSuccess,
-    NodeErrorEvent,
-    NodeStartProcessEvent,
     StartFlowRequest,
 )
 from griptape_nodes.retained_mode.events.workflow_events import ListAllWorkflowsRequest, ListAllWorkflowsResultSuccess
 
-from nuke_host_api import execution_bridge, host_claim, loaded_workflow, notify
+from nuke_host_api import execution_bridge, host_claim, loaded_workflow
 from nuke_host_api.events import (
     NukeCancelExecutionRequest,
     NukeConnectRequest,
@@ -36,10 +34,8 @@ from nuke_host_api.events import (
     NukeLoadWorkflowRequest,
     NukeLoadWorkflowResultFailure,
     NukeLoadWorkflowResultSuccess,
-    NukeNodeStateEvent,
     NukeSetParameterValuesRequest,
 )
-from nuke_host_api.execution_bridge import ExecutionBridge
 from nuke_host_api.handlers import (
     handle_cancel_execution,
     handle_connect,
@@ -55,11 +51,11 @@ from tests.unit.host_api_fakes import (
     ENGINE_NAME,
     ENGINE_VERSION,
     SHAPE,
-    EnvelopeWorkflow,
     FakeEngine,
     connect_multi_workflow_host,
     execute_responses,
     load_responses,
+    names_event_workflows,
     use_engine,
 )
 
@@ -105,7 +101,7 @@ class TestNegotiation:
         self, monkeypatch: pytest.MonkeyPatch, offered: list[int], negotiated: int
     ) -> None:
         use_engine(monkeypatch, {GetEngineVersionRequest: ENGINE_VERSION, GetEngineNameRequest: ENGINE_NAME})
-        EnvelopeWorkflow(monkeypatch)
+        names_event_workflows(monkeypatch)
 
         result = await handle_connect(NukeConnectRequest(client_protocol_versions=offered, client_name="Nuke shot_040"))
 
@@ -311,99 +307,6 @@ class TestMultiWorkflowVerbs:
         await handle_cancel_execution(NukeCancelExecutionRequest(workflow_id="wf1"))
 
         assert engine.named_for(CancelFlowRequest) == ["wf1-open"]
-
-
-class TestNotifications:
-    @pytest.fixture
-    def published(self, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-        sent: list[Any] = []
-        monkeypatch.setattr(notify, "publish", sent.append)
-        return sent
-
-    def _load(self, engine: FakeEngine, *names: str) -> None:
-        for name in names:
-            engine.open_workflows.open(f"{name}-open")
-            loaded_workflow.record(f"{name}-open", name, opened_by_host=True)
-
-    def test_an_event_names_the_workflow_that_emitted_it(
-        self, monkeypatch: pytest.MonkeyPatch, published: list[Any]
-    ) -> None:
-        engine = use_engine(monkeypatch)
-        self._load(engine, "wf0", "wf1")
-
-        with engine.bind_workflow(engine.open_workflows.find("wf1-open")):
-            ExecutionBridge()._on_node_start(NodeStartProcessEvent(node_name="Blur"))
-
-        assert [(p.node_name, p.workflow_id) for p in published if isinstance(p, NukeNodeStateEvent)] == [
-            ("Blur", "wf1")
-        ]
-
-    def test_unbound_work_belongs_to_the_lone_loaded_workflow(
-        self, monkeypatch: pytest.MonkeyPatch, published: list[Any]
-    ) -> None:
-        engine = use_engine(monkeypatch)
-        self._load(engine, "wf1")
-
-        ExecutionBridge()._on_node_start(NodeStartProcessEvent(node_name="Blur"))
-
-        assert published[-1].workflow_id == "wf1"
-
-    def test_unbound_work_with_several_loaded_is_reported_unattributed_not_dropped(
-        self, monkeypatch: pytest.MonkeyPatch, published: list[Any]
-    ) -> None:
-        engine = use_engine(monkeypatch)
-        self._load(engine, "wf0", "wf1")
-
-        ExecutionBridge()._on_node_start(NodeStartProcessEvent(node_name="Blur"))
-
-        assert published[-1].workflow_id == ""
-
-
-class TestNotificationsOnAnEngineThatNamesEventWorkflows:
-    """The workflow comes from the envelope, so it is right for events a worker relays with nothing bound."""
-
-    @pytest.fixture
-    def published(self, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
-        sent: list[Any] = []
-        monkeypatch.setattr(notify, "publish", sent.append)
-        return sent
-
-    @pytest.fixture
-    def envelope(self, monkeypatch: pytest.MonkeyPatch) -> EnvelopeWorkflow:
-        engine = use_engine(monkeypatch)
-        for name in ("wf0", "wf1"):
-            engine.open_workflows.open(f"{name}-open")
-            loaded_workflow.record(f"{name}-open", name, opened_by_host=True)
-        return EnvelopeWorkflow(monkeypatch)
-
-    def test_an_event_relayed_with_nothing_bound_names_its_workflow_while_several_are_loaded(
-        self, envelope: EnvelopeWorkflow, published: list[Any]
-    ) -> None:
-        envelope.current = "wf1-open"
-
-        ExecutionBridge()._on_node_start(NodeStartProcessEvent(node_name="Blur"))
-
-        assert published[-1].workflow_id == "wf1"
-
-    def test_an_event_from_a_workflow_the_host_did_not_load_never_reaches_the_bridge(
-        self, envelope: EnvelopeWorkflow
-    ) -> None:
-        envelope.current = "editor-tab"
-        reached: list[Any] = []
-
-        execution_bridge._for_host(reached.append)(NodeStartProcessEvent(node_name="Blur"))
-
-        assert reached == []
-
-    def test_a_node_error_counts_against_the_run_of_the_workflow_it_came_from(self, envelope: EnvelopeWorkflow) -> None:
-        bridge = ExecutionBridge()
-        envelope.current = "wf0-open"
-        bridge._on_node_error(NodeErrorEvent(node_name="Blur", error_message="kaboom"))
-
-        wf0, wf1 = loaded_workflow.resolve("wf0"), loaded_workflow.resolve("wf1")
-        assert wf0 is not None
-        assert wf1 is not None
-        assert (wf0.outcome.node_error, wf1.outcome.node_error) == ("kaboom", "")
 
 
 class TestConnectRefusal:
