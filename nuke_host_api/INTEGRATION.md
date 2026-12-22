@@ -143,7 +143,8 @@ so store it as a secret and keep it out of Nuke scripts and logs.
 | Refusal | Meaning | What the host does |
 |---|---|---|
 | `401` on the upgrade | The token is wrong, or was regenerated | Ask the artist for the current token. Do not retry with the same one |
-| `403` on the upgrade | The upgrade carried an `Origin` the engine does not trust, which some WebSocket libraries add by default | Send no `Origin` header |
+| `403` on the upgrade, body starts `Origin not allowed` | The upgrade carried an `Origin` the engine does not trust, which some WebSocket libraries add by default | Send no `Origin` header |
+| `403` on the upgrade, any other body | The engine could not read its own token to check this one | Retry after a delay |
 | Upgrade succeeds, then close code `4401` | No `Authorization` header was sent | Send the token |
 
 A WebSocket library that cannot set upgrade headers sends the token as its first frame instead,
@@ -157,7 +158,8 @@ This path also closes with `4401` when the token is wrong, and with `1013` when 
 check it yet, which is worth retrying.
 
 `griptape-nodes` before 0.111.0 has no token check and can refuse an upgrade that carries one with
-`403`. Make the token an optional setting, and send the header only when it is set.
+`403`, where retrying does not help. Make the token an optional setting, and send the header only
+when it is set.
 
 **Take the URL as configuration, do not discover it.** Host and port belong in a host-side
 setting (a plugin preference, a knob, an environment variable the host defines) defaulted
