@@ -92,7 +92,8 @@ report, and a connect that cannot name the engine is still a successful handshak
 
 Finding an engine to connect to happens off the wire, because a host has no connection yet:
 a host holds the `websocket_direct` URL as its own setting, defaulted to
-`ws://127.0.0.1:18125/`, and a completed handshake is the liveness check. The engine's
+`ws://127.0.0.1:18125/`, along with the engine access token it connects with. A completed
+handshake that carried the token is the liveness check. The engine's
 `engines.json` is app-layer internal and deliberately not part of what a host reads. See
 `INTEGRATION.md`.
 
@@ -102,8 +103,8 @@ The host claim is advisory and checked only at connect. For claim keys, refusals
 notifications, and lifetime rules, see [NukeConnectRequest](INTEGRATION.md#nukeconnectrequest).
 Three choices are deliberate:
 
-- No other verb checks the claim. The transport authenticates nothing, and the editor would not
-  carry a claim token.
+- No other verb checks the claim. The transport's access token is the same for every client, so it
+  can't tell hosts apart, and the editor would not carry a claim token.
 - `force` publishes `NukeHostDisconnectEvent` instead of closing a socket. The transport can only
   close every connection, which would drop the editor too.
 - `NukeDisconnectRequest` releases the claim only for the name that holds it. It is the host's
@@ -646,8 +647,8 @@ Without that guard, a rename propagated through the tests can leave the suite gr
   open. A host should confirm with the artist before sending it.
 - **One workflow per host.** The engine can hold several open, but this layer tracks only the
   one the host loaded last, so a second Nuke node's load replaces the first's.
-- **`websocket_direct` ships disabled.** Every machine needs a config edit before a plugin can
-  reach an engine. Worth an engine-side default.
+- **`websocket_direct` ships disabled.** Every machine needs a config edit, and the host needs the
+  engine access token, before a plugin can reach an engine. Worth an engine-side default.
 - **`NukeGetParameterValuesRequest` and `NukeLoadWorkflowRequest` cost one engine request per
   declared parameter, with no transport-level batching in this layer.** A workflow's declared
   surface is knobs, not hundreds of them, so the cost has not mattered in practice. If it ever
