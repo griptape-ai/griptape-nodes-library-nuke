@@ -111,8 +111,8 @@ Transports are keyed by name, and one the config omits keeps its default, so nam
 
 `host` and `port` are the defaults, spelled out because a second engine on one machine
 needs a second port: the engine refuses to start when the port is already bound. Keep
-`host` on loopback. There is no TLS and no auth handshake, so anything that can reach the
-port can drive the engine, and a routable bind address publishes that to the network.
+`host` on loopback. There is no TLS, so a routable bind address sends the
+[access token](#2-open-the-connection) and everything after it over the network in the clear.
 
 A field name the transport does not define is dropped and logged on its own, and a known
 field with an unusable value disables that transport instead of falling back to its default.
@@ -126,12 +126,38 @@ Do **not** try to read this config over the wire. A host has no connection yet, 
 
 ```
 ws://127.0.0.1:18125/
+Authorization: Bearer <engine access token>
 ```
 
 The server accepts `/` and `/ws/engines/events`, with or without a query string, and
-rejects any other path with a 404 during the handshake. A completed handshake is the
-liveness check: connection refused means no engine is listening on that port with the
-driver enabled.
+rejects any other path with a 404 during the handshake. A completed handshake that carried
+the token is the liveness check: connection refused means no engine is listening on that port
+with the driver enabled.
+
+**Send the engine access token on the upgrade.** `griptape-nodes` 0.111.0 and later refuses a
+connection without it. The artist copies the token from the editor's **Settings > MCP Servers >
+Connect Other Apps**. A studio can instead set `GTN_ENGINE_ACCESS_TOKEN` in the engine's
+environment and give the host the same value. Anything holding the token can drive the engine,
+so store it as a secret and keep it out of Nuke scripts and logs.
+
+| Refusal | Meaning | What the host does |
+|---|---|---|
+| `401` on the upgrade | The token is wrong, or was regenerated | Ask the artist for the current token. Do not retry with the same one |
+| `403` on the upgrade | The upgrade carried an `Origin` the engine does not trust, which some WebSocket libraries add by default | Send no `Origin` header |
+| Upgrade succeeds, then close code `4401` | No `Authorization` header was sent | Send the token |
+
+A WebSocket library that cannot set upgrade headers sends the token as its first frame instead,
+within 5 seconds, and waits for `{ "type": "authenticated" }` before sending anything else:
+
+```json
+{ "type": "authenticate", "payload": { "credential": "<engine access token>" } }
+```
+
+This path also closes with `4401` when the token is wrong, and with `1013` when the engine cannot
+check it yet, which is worth retrying.
+
+`griptape-nodes` before 0.111.0 has no token check and can refuse an upgrade that carries one with
+`403`. Make the token an optional setting, and send the header only when it is set.
 
 **Take the URL as configuration, do not discover it.** Host and port belong in a host-side
 setting (a plugin preference, a knob, an environment variable the host defines) defaulted
@@ -191,7 +217,7 @@ whose `payload_type` does not begin with `Nuke`.
 
 | Question | Where the answer is |
 |---|---|
-| Which engines exist | Configured URLs ([step 2](#2-open-the-connection)); a completed handshake checks liveness |
+| Which engines exist | Configured URLs ([step 2](#2-open-the-connection)); a completed handshake that carried the token checks liveness |
 | Which engine is this, and is it busy | `NukeConnectResultSuccess` for id, name, version, and session, then `NukeGetExecutionStateRequest` for what is running |
 | Is a Nuke session already driving it | The claim holder named in a connect success or refusal. A refusal also reports `running` and `workflow_id`. Before connecting, the `clients` list in engine discovery is a hint only: an empty list does not mean the engine is unclaimed |
 
@@ -1594,8 +1620,9 @@ Read from the engine's `websocket_direct` implementation, as noted under
 | A slow reader is buffered, not dropped | Each connection has its own unbounded outbound queue drained by its own writer task, so a host that stops reading costs the engine memory rather than losing frames, and never stalls another client. Read on a dedicated thread regardless: that queue is the engine's memory, not the host's |
 | No replay | No buffer, backlog, or resume cursor. A frame reaches only the connections subscribed at that instant, so subscribe before starting work |
 | Topic routing is not filtering | Every subscriber to a topic gets every frame on it, and `event_topic` is shared with the editor. Filter on `request_id` and `payload_type` too |
-| No auth, no TLS | Anything that can reach the port can drive the engine. The loopback bind is the only access control there is |
-| No continuity across reconnects | After a drop: reconnect, re-subscribe both topics, re-issue `NukeConnectRequest`, re-read state |
+| No TLS | The token and all traffic cross the socket in the clear. Keep the bind on loopback |
+| One token for every client | The [access token](#2-open-the-connection) admits a client to the whole engine. It does not identify the host or limit what it can do |
+| No continuity across reconnects | After a drop: reconnect with the token, re-subscribe both topics, re-issue `NukeConnectRequest`, re-read state |
 
 `NukeGetExecutionStateRequest` is the authority whenever running state is uncertain, and
 `NukeGetParameterValuesRequest` whenever a parameter's value is.
