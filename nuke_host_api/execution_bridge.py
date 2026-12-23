@@ -41,14 +41,17 @@ logger = logging.getLogger("griptape_nodes")
 def _for_host(callback: Callable[[Any, LoadedWorkflow], None]) -> Callable[..., None]:
     """Call ``callback`` with the host's workflow each event belongs to, dropping events that are not the host's.
 
-    An engine that names each event's workflow hands it over as ``workflow_id``. An older one
-    does not, and the workflow is read from the binding, here on the emitting call stack.
+    An engine that names each event's workflow hands over the event's envelope, which carries it.
+    An older one hands over the event alone, and the workflow is read from the binding, here on
+    the emitting call stack.
     """
 
-    def listener(event: Any, workflow_id: str | None = None) -> None:
+    def listener(received: Any) -> None:
         if engine.names_event_workflows():
-            workflow = loaded_workflow.named_by_event(workflow_id)
+            event = received.payload
+            workflow = loaded_workflow.named_by_event(received.open_workflow_id)
         else:
+            event = received
             workflow = loaded_workflow.bound_to_event()
         if workflow is not None:
             callback(event, workflow)
@@ -86,11 +89,11 @@ class ExecutionBridge:
         event_manager = GriptapeNodes.EventManager()
         # Kept so teardown removes the same wrapper objects it added.
         self._listeners = tuple((event_type, _for_host(callback)) for event_type, callback in self._subscriptions())
-        # Typed loosely because the oldest supported engine's method has no with_workflow_id.
+        # Typed loosely because the oldest supported engine's method has no with_envelope.
         add_listener: Callable[..., None] = event_manager.add_listener_to_execution_event
         for event_type, listener in self._listeners:
             if engine.names_event_workflows():
-                add_listener(event_type, listener, with_workflow_id=True)
+                add_listener(event_type, listener, with_envelope=True)
             else:
                 add_listener(event_type, listener)
 

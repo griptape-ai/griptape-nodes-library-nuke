@@ -41,10 +41,9 @@ from griptape_nodes.retained_mode.runtime.binding import bound_workflow
 
 from nuke_host_api.protocol import MULTI_WORKFLOW_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 
-# False on engines before listeners could ask for it; they are still supported, at protocol version 1.
-_NAMES_EVENT_WORKFLOWS = (
-    "with_workflow_id" in inspect.signature(EventManager.add_listener_to_execution_event).parameters
-)
+# Whether a listener can ask for an event's envelope, which names its workflow. False on engines
+# before that; they are still supported, at protocol version 1.
+_NAMES_EVENT_WORKFLOWS = "with_envelope" in inspect.signature(EventManager.add_listener_to_execution_event).parameters
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager

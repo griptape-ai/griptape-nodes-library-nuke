@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from griptape.artifacts import ImageUrlArtifact
-from griptape_nodes.retained_mode.events.base_events import AppEvent
+from griptape_nodes.retained_mode.events.base_events import AppEvent, ExecutionEvent
 from griptape_nodes.retained_mode.events.execution_events import (
     ControlFlowCancelledEvent,
     ControlFlowResolvedEvent,
@@ -49,13 +49,11 @@ class FakeEventManager:
     def __init__(self) -> None:
         self.listeners: dict[type, set] = {}
         self.emitted: list[Any] = []
-        self.with_workflow_id: dict[Any, bool] = {}
+        self.with_envelope: dict[Any, bool] = {}
 
-    def add_listener_to_execution_event(
-        self, event_type: type, callback: Any, *, with_workflow_id: bool = False
-    ) -> None:
+    def add_listener_to_execution_event(self, event_type: type, callback: Any, *, with_envelope: bool = False) -> None:
         self.listeners.setdefault(event_type, set()).add(callback)
-        self.with_workflow_id[callback] = with_workflow_id
+        self.with_envelope[callback] = with_envelope
 
     def remove_listener_for_execution_event(self, event_type: type, callback: Any) -> None:
         self.listeners.get(event_type, set()).discard(callback)
@@ -393,11 +391,11 @@ class TestTranslation:
 def _deliver(event_manager: FakeEventManager, event: Any, workflow_id: str | None = None) -> None:
     """Fan an event out to the installed listeners, as the engine's event manager does.
 
-    A listener that asked is called with ``workflow_id``, the open workflow the event's envelope names.
+    A listener that asked is called with the event's envelope, which names ``workflow_id``.
     """
     for listener in list(event_manager.listeners.get(type(event), ())):
-        if event_manager.with_workflow_id[listener]:
-            listener(event, workflow_id)
+        if event_manager.with_envelope[listener]:
+            listener(ExecutionEvent(payload=event, open_workflow_id=workflow_id))
         else:
             listener(event)
 
@@ -476,11 +474,11 @@ class TestOnAnEngineThatNamesEventWorkflows:
             fake.open_workflows.open(f"{name}-open")
             loaded_workflow.record(f"{name}-open", name, opened_by_host=True)
 
-    def test_install_asks_for_the_workflow_id_on_every_listener(self, event_manager: FakeEventManager) -> None:
+    def test_install_asks_for_the_envelope_on_every_listener(self, event_manager: FakeEventManager) -> None:
         ExecutionBridge().install()
 
-        assert event_manager.with_workflow_id
-        assert all(event_manager.with_workflow_id.values())
+        assert event_manager.with_envelope
+        assert all(event_manager.with_envelope.values())
 
     def test_an_event_relayed_with_nothing_bound_names_its_workflow_while_several_are_loaded(
         self, event_manager: FakeEventManager
@@ -530,5 +528,5 @@ class TestOnAnEngineThatCannotNameEventWorkflows:
     def test_install_registers_listeners_the_way_that_engine_accepts(self, event_manager: FakeEventManager) -> None:
         ExecutionBridge().install()
 
-        assert event_manager.with_workflow_id
-        assert not any(event_manager.with_workflow_id.values())
+        assert event_manager.with_envelope
+        assert not any(event_manager.with_envelope.values())
