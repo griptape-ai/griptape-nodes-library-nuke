@@ -3,116 +3,110 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
 
 from nuke_host_api.events import NukeExecutionStateEvent
 from nuke_host_api.protocol import ExecutionState
 
 # Bridge callbacks run on engine worker threads; the host run concludes on the loop.
 _LOCK = threading.Lock()
-_host_run = False
-_node_error = ""
-_cancel_detail: str | None = None
-_terminal_node = ""
-# Reaching End Flow is what a host run promises; the engine reports success for a run whose control
-# chain just stops (griptape-nodes-engine#6210).
-_end_nodes: frozenset[str] = frozenset()
-_reached_end = False
-_last: NukeExecutionStateEvent | None = None
-_last_workflow_id = ""
 
 
-def begin_host_run(end_nodes: frozenset[str]) -> None:
+@dataclass
+class RunOutcome:
+    """One loaded workflow's run in progress and its last verdict."""
+
+    host_run: bool = False
+    node_error: str = ""
+    cancel_detail: str | None = None
+    terminal_node: str = ""
+    # Reaching End Flow is what a host run promises; the engine reports success for a run whose
+    # control chain just stops (griptape-nodes-engine#6210).
+    end_nodes: frozenset[str] = frozenset()
+    reached_end: bool = False
+    last: NukeExecutionStateEvent | None = None
+
+
+def begin_host_run(outcome: RunOutcome, end_nodes: frozenset[str]) -> None:
     """Hold the verdict until the start request answers, and fail it unless one of ``end_nodes`` resolves."""
-    global _host_run, _end_nodes  # noqa: PLW0603
     with _LOCK:
-        _reset()
-        _host_run = True
-        _end_nodes = end_nodes
+        _reset(outcome)
+        outcome.host_run = True
+        outcome.end_nodes = end_nodes
 
 
-def host_run() -> bool:
+def host_run(outcome: RunOutcome) -> bool:
     with _LOCK:
-        return _host_run
+        return outcome.host_run
 
 
-def note_node_error(message: str) -> None:
-    global _node_error  # noqa: PLW0603
+def note_node_error(outcome: RunOutcome, message: str) -> None:
     with _LOCK:
-        if not _node_error:
-            _node_error = message or "A node failed."
+        if not outcome.node_error:
+            outcome.node_error = message or "A node failed."
 
 
-def note_node_resolved(node_name: str) -> None:
-    global _reached_end  # noqa: PLW0603
+def note_node_resolved(outcome: RunOutcome, node_name: str) -> None:
     with _LOCK:
-        if node_name in _end_nodes:
-            _reached_end = True
+        if node_name in outcome.end_nodes:
+            outcome.reached_end = True
 
 
-def on_resolved(terminal_node: str, workflow_id: str) -> NukeExecutionStateEvent | None:
-    global _terminal_node  # noqa: PLW0603
+def on_resolved(outcome: RunOutcome, terminal_node: str, workflow_id: str) -> NukeExecutionStateEvent | None:
     with _LOCK:
-        _terminal_node = terminal_node
-        return None if _host_run else _conclude(None, workflow_id)
+        outcome.terminal_node = terminal_node
+        return None if outcome.host_run else _conclude(outcome, None, workflow_id)
 
 
-def on_cancelled(detail: str, workflow_id: str) -> NukeExecutionStateEvent | None:
-    global _cancel_detail  # noqa: PLW0603
+def on_cancelled(outcome: RunOutcome, detail: str, workflow_id: str) -> NukeExecutionStateEvent | None:
     with _LOCK:
-        _cancel_detail = detail
-        return None if _host_run else _conclude(None, workflow_id)
+        outcome.cancel_detail = detail
+        return None if outcome.host_run else _conclude(outcome, None, workflow_id)
 
 
-def conclude(start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
+def conclude(outcome: RunOutcome, start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
     with _LOCK:
-        return _conclude(start_failure, workflow_id)
+        return _conclude(outcome, start_failure, workflow_id)
 
 
-def last(workflow_id: str) -> NukeExecutionStateEvent | None:
+def last(outcome: RunOutcome) -> NukeExecutionStateEvent | None:
     with _LOCK:
-        return _last if _last is not None and _last_workflow_id == workflow_id else None
+        return outcome.last
 
 
-def clear() -> None:
-    global _last, _last_workflow_id  # noqa: PLW0603
-    with _LOCK:
-        _reset()
-        _last = None
-        _last_workflow_id = ""
-
-
-def _conclude(start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
-    global _last, _last_workflow_id  # noqa: PLW0603
+def _conclude(outcome: RunOutcome, start_failure: str | None, workflow_id: str) -> NukeExecutionStateEvent:
     if start_failure is not None:
         state, detail = ExecutionState.FAILED, start_failure
-    elif _cancel_detail is not None:
-        state, detail = ExecutionState.CANCELLED, _cancel_detail
-    elif _node_error:
-        state, detail = ExecutionState.FAILED, _node_error
-    elif _end_nodes and not _reached_end:
-        state, detail = ExecutionState.FAILED, _end_not_reached_detail()
+    elif outcome.cancel_detail is not None:
+        state, detail = ExecutionState.CANCELLED, outcome.cancel_detail
+    elif outcome.node_error:
+        state, detail = ExecutionState.FAILED, outcome.node_error
+    elif outcome.end_nodes and not outcome.reached_end:
+        state, detail = ExecutionState.FAILED, _end_not_reached_detail(outcome)
     else:
         state, detail = ExecutionState.SUCCEEDED, "Workflow finished."
-    _last = NukeExecutionStateEvent(state=state, terminal_node=_terminal_node, detail=detail)
-    _last_workflow_id = workflow_id
-    _reset()
-    return _last
+    verdict = NukeExecutionStateEvent(
+        state=state, terminal_node=outcome.terminal_node, detail=detail, workflow_id=workflow_id
+    )
+    _reset(outcome)
+    outcome.last = verdict
+    return verdict
 
 
-def _end_not_reached_detail() -> str:
-    end_nodes = " or ".join(f"'{name}'" for name in sorted(_end_nodes))
-    if _terminal_node:
-        stopped = f"The run stopped at '{_terminal_node}'"
+def _end_not_reached_detail(outcome: RunOutcome) -> str:
+    end_nodes = " or ".join(f"'{name}'" for name in sorted(outcome.end_nodes))
+    if outcome.terminal_node:
+        stopped = f"The run stopped at '{outcome.terminal_node}'"
     else:
         stopped = "The run stopped"
     return f"{stopped} before {end_nodes} ran, so the workflow produced no outputs."
 
 
-def _reset() -> None:
-    global _host_run, _node_error, _cancel_detail, _terminal_node, _end_nodes, _reached_end  # noqa: PLW0603
-    _host_run = False
-    _node_error = ""
-    _cancel_detail = None
-    _terminal_node = ""
-    _end_nodes = frozenset()
-    _reached_end = False
+def _reset(outcome: RunOutcome) -> None:
+    """Forget the run in progress; the last verdict stays until the next one replaces it."""
+    outcome.host_run = False
+    outcome.node_error = ""
+    outcome.cancel_detail = None
+    outcome.terminal_node = ""
+    outcome.end_nodes = frozenset()
+    outcome.reached_end = False

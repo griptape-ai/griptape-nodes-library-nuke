@@ -12,6 +12,7 @@ from nuke_host_api.engine import (
     event_topic,
     join_session_as_host,
     leave_session_as_host,
+    offered_protocol_versions,
     session_id,
 )
 from nuke_host_api.events import (
@@ -27,7 +28,6 @@ from nuke_host_api.events import (
 )
 from nuke_host_api.protocol import (
     PROTOCOL_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS,
     VALUE_TYPES,
     DisconnectCause,
 )
@@ -39,21 +39,30 @@ def _local_time(epoch_seconds: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch_seconds))
 
 
+def _activity(running_workflow_ids: list[str]) -> str:
+    if not running_workflow_ids:
+        return ""
+    if len(running_workflow_ids) == 1:
+        return f"A workflow ({running_workflow_ids[0]}) is running now. "
+    return f"Workflows ({', '.join(running_workflow_ids)}) are running now. "
+
+
 @verb(NukeConnectRequest)
 async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSuccess | NukeConnectResultFailure:
     offered = request.client_protocol_versions or [PROTOCOL_VERSION]
-    mutual = sorted(set(offered) & set(SUPPORTED_PROTOCOL_VERSIONS), reverse=True)
+    supported = list(offered_protocol_versions())
+    mutual = sorted(set(offered) & set(supported), reverse=True)
 
     if not mutual:
         return failure(
             NukeConnectResultFailure,
             attempted=f"to connect a host speaking protocol version(s) {offered}",
             because=(
-                f"this library supports {list(SUPPORTED_PROTOCOL_VERSIONS)}. "
+                f"this library supports {supported} on this engine. "
                 f"Update the host plugin, or install a library version that still supports it."
             ),
             error=ValueError,
-            supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+            supported_protocol_versions=supported,
         )
 
     client = host_claim.canonical_name(request.client_name)
@@ -66,15 +75,18 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
                 "Send a client_name that differs per session, such as the script name and user."
             ),
             error=ValueError,
-            supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+            supported_protocol_versions=supported,
         )
 
-    attempt = host_claim.claim(client, force=request.force)
+    attempt = host_claim.claim(client, force=request.force, protocol_version=mutual[0])
 
     if not attempt.granted:
-        running = await flow_run.busy()
-        workflow_id = loaded_workflow.workflow_id()
-        activity = f"A workflow{f' ({workflow_id})' if workflow_id else ''} is running now. " if running else ""
+        loaded = loaded_workflow.all_loaded()
+        running_workflow_ids = [entry.name for entry in loaded if await flow_run.busy(entry)]
+        running = bool(running_workflow_ids)
+        # One field for one workflow, as in version 1; with several loaded only the list can say which.
+        workflow_id = loaded[0].name if len(loaded) == 1 else ""
+        activity = _activity(running_workflow_ids)
         return failure(
             NukeConnectResultFailure,
             attempted=f"to connect {client}",
@@ -84,11 +96,12 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
                 f"Send force=true to become that host instead. The other host is not disconnected, "
                 f"keeps its own event subscription, and can still drive this engine."
             ),
-            supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+            supported_protocol_versions=supported,
             host_client_name=attempt.holder.client_name,
             host_connected_at=attempt.holder.connected_at,
             running=running,
             workflow_id=workflow_id,
+            running_workflow_ids=running_workflow_ids,
         )
 
     if attempt.displaced:
@@ -118,7 +131,7 @@ async def handle_connect(request: NukeConnectRequest) -> NukeConnectResultSucces
 
     return NukeConnectResultSuccess(
         protocol_version=mutual[0],
-        supported_protocol_versions=list(SUPPORTED_PROTOCOL_VERSIONS),
+        supported_protocol_versions=supported,
         engine_version=await engine_version(),
         library_version=library_version.version(),
         event_topic=event_topic(),

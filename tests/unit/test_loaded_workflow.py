@@ -23,7 +23,7 @@ from griptape_nodes.retained_mode.events.context_events import (
 from griptape_nodes.retained_mode.events.execution_events import GetFlowStateRequest, StartFlowRequest
 from griptape_nodes.retained_mode.events.parameter_events import GetParameterValueRequest
 
-from nuke_host_api import flow_run, loaded_workflow
+from nuke_host_api import loaded_workflow
 from nuke_host_api.events import (
     NukeExecuteWorkflowRequest,
     NukeExecuteWorkflowResultFailure,
@@ -36,6 +36,7 @@ from nuke_host_api.events import (
     NukeLoadWorkflowResultSuccess,
 )
 from nuke_host_api.handlers import handle_execute_workflow, handle_get_parameter_values, handle_load_workflow
+from tests.detached_run import settled
 from tests.unit.host_api_fakes import FakeEngine, execute_responses, load_responses, use_engine
 
 
@@ -78,7 +79,7 @@ class TestLoad:
 
         assert isinstance(result, NukeLoadWorkflowResultSuccess)
         assert result.workflow_id == "wf1"
-        assert loaded_workflow.current() == loaded_workflow.LoadedWorkflow(
+        assert loaded_workflow.resolve() == loaded_workflow.LoadedWorkflow(
             open_id="copy-1", name="wf1", opened_by_host=True
         )
 
@@ -93,7 +94,7 @@ class TestLoad:
 
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
-        assert loaded_workflow.current() == loaded_workflow.LoadedWorkflow(
+        assert loaded_workflow.resolve() == loaded_workflow.LoadedWorkflow(
             open_id="wf1-open", name="wf1", opened_by_host=False
         )
         assert engine.open_workflows.find("wf1-open") is not None
@@ -131,7 +132,7 @@ class TestLoad:
         kinds = [type(r) for r in engine.requests if isinstance(r, (CloseWorkflowRequest, OpenWorkflowRequest))]
         assert kinds == [CloseWorkflowRequest, OpenWorkflowRequest]
         assert _closes(engine) == ["wf1-open"]
-        assert loaded_workflow.current() == loaded_workflow.LoadedWorkflow(
+        assert loaded_workflow.resolve() == loaded_workflow.LoadedWorkflow(
             open_id="wf1-open", name="wf1", opened_by_host=True
         )
 
@@ -143,7 +144,7 @@ class TestLoad:
         await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
         assert _closes(engine) == []
-        assert loaded_workflow.current() == loaded_workflow.LoadedWorkflow(
+        assert loaded_workflow.resolve() == loaded_workflow.LoadedWorkflow(
             open_id="wf1-open", name="wf1", opened_by_host=False
         )
 
@@ -161,7 +162,7 @@ class TestLoad:
         assert isinstance(result, NukeLoadWorkflowResultFailure)
         assert result.engine_state_cleared is False
         assert not any(isinstance(r, OpenWorkflowRequest) for r in engine.requests)
-        assert loaded_workflow.current() == loaded_workflow.LoadedWorkflow(
+        assert loaded_workflow.resolve() == loaded_workflow.LoadedWorkflow(
             open_id="wf1-open", name="wf1", opened_by_host=True
         )
 
@@ -179,7 +180,7 @@ class TestLoad:
         assert isinstance(result, NukeLoadWorkflowResultFailure)
         assert result.engine_state_cleared is True
         assert "nothing is loaded now" in str(result.result_details)
-        assert loaded_workflow.current() is None
+        assert loaded_workflow.resolve() is None
 
     async def test_a_refused_close_still_loads_the_new_workflow(
         self, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
@@ -194,7 +195,7 @@ class TestLoad:
         result = await handle_load_workflow(NukeLoadWorkflowRequest(workflow_id="wf1"))
 
         assert isinstance(result, NukeLoadWorkflowResultSuccess)
-        assert loaded_workflow.current() == loaded_workflow.LoadedWorkflow(
+        assert loaded_workflow.resolve() == loaded_workflow.LoadedWorkflow(
             open_id="wf1-open", name="wf1", opened_by_host=True
         )
         assert "Could not close 'wf0'" in str(result.result_details), "the host must learn it is still open"
@@ -215,7 +216,7 @@ class TestVerbs:
         loaded_workflow.record("wf1-open", "wf1", opened_by_host=True)
 
         result = await handle_execute_workflow(NukeExecuteWorkflowRequest(inputs={"Start Flow": {"topic": "x"}}))
-        await flow_run._RUN  # type: ignore[misc]
+        await settled()
 
         assert isinstance(result, NukeExecuteWorkflowResultSuccess)
         assert result.workflow_id == "wf1"
@@ -251,35 +252,66 @@ class TestVerbs:
         assert engine.requests == []
 
 
-class TestEmittedElsewhere:
-    def test_another_workflows_work_is_elsewhere_before_the_host_loads(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        engine = use_engine(monkeypatch)
-        with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
-            assert loaded_workflow.emitted_elsewhere() is True
+class TestWorkflowBoundToAnEvent:
+    """An engine that can't name an event's workflow is read from the binding, as before several could be loaded."""
 
-    def test_another_workflows_work_is_elsewhere(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        engine = use_engine(monkeypatch)
-        engine.open_workflows.open("wf1-open")
-        loaded_workflow.record("wf1-open", "wf1", opened_by_host=True)
-        with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
-            assert loaded_workflow.emitted_elsewhere() is True
-
-    def test_the_hosts_own_work_is_not_elsewhere(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        engine = use_engine(monkeypatch)
-        loaded_workflow.record("wf1-open", "wf1", opened_by_host=True)
-        with engine.bind_workflow(engine.open_workflows.open("wf1-open")):
-            assert loaded_workflow.emitted_elsewhere() is False
-
-    def test_unbound_work_is_not_elsewhere(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        use_engine(monkeypatch).open_workflows.open("wf1-open")
-        loaded_workflow.record("wf1-open", "wf1", opened_by_host=True)
-        assert loaded_workflow.emitted_elsewhere() is False
-
-    def test_another_workflows_work_is_elsewhere_once_the_hosts_workflow_closes(
+    def test_another_workflows_work_is_not_the_hosts_before_the_host_loads(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verbs report nothing loaded then, so another workflow's events are not the host's."""
+        engine = use_engine(monkeypatch)
+        with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
+            assert loaded_workflow.bound_to_event() is None
+
+    def test_another_workflows_work_is_not_the_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = use_engine(monkeypatch, loaded="wf1")
+        with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
+            assert loaded_workflow.bound_to_event() is None
+
+    def test_the_hosts_own_work_is_its_workflow(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = use_engine(monkeypatch, loaded="wf1")
+        with engine.bind_workflow(engine.open_workflows.find("wf1-open")):
+            assert loaded_workflow.bound_to_event() == loaded_workflow.resolve("wf1")
+
+    def test_unbound_work_belongs_to_the_lone_loaded_workflow(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        use_engine(monkeypatch, loaded="wf1")
+        assert loaded_workflow.bound_to_event() == loaded_workflow.resolve("wf1")
+
+    def test_unbound_work_with_nothing_loaded_is_unattributed_not_dropped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        use_engine(monkeypatch)
+        assert loaded_workflow.bound_to_event() is loaded_workflow.unattributed()
+
+    def test_unbound_work_with_several_loaded_is_unattributed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        engine = use_engine(monkeypatch, loaded="wf1")
+        engine.open_workflows.open("wf0-open")
+        loaded_workflow.record("wf0-open", "wf0", opened_by_host=True)
+
+        assert loaded_workflow.bound_to_event() is loaded_workflow.unattributed()
+
+    def test_another_workflows_work_is_not_the_hosts_once_the_hosts_workflow_closes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         engine = use_engine(monkeypatch)
         loaded_workflow.record("closed-in-editor", "wf0", opened_by_host=True)
         with engine.bind_workflow(engine.open_workflows.open("editor-tab")):
-            assert loaded_workflow.emitted_elsewhere() is True
+            assert loaded_workflow.bound_to_event() is None
+
+
+class TestWorkflowNamedByAnEvent:
+    """An engine that names each event's workflow hands the id over, so the binding does not matter."""
+
+    def test_the_hosts_workflow_is_found_by_the_id_the_event_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        use_engine(monkeypatch, loaded="wf1")
+
+        assert loaded_workflow.named_by_event("wf1-open") == loaded_workflow.resolve("wf1")
+
+    def test_an_event_naming_another_workflow_is_not_the_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        use_engine(monkeypatch, loaded="wf1")
+
+        assert loaded_workflow.named_by_event("editor-tab") is None
+
+    def test_an_event_that_belongs_to_no_workflow_is_not_the_hosts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        use_engine(monkeypatch, loaded="wf1")
+
+        assert loaded_workflow.named_by_event(None) is None

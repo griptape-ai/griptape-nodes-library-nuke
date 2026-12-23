@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,14 @@ from griptape_nodes.retained_mode.events.workflow_events import (
     ListAllWorkflowsResultSuccess,
 )
 from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+from griptape_nodes.retained_mode.managers.event_manager import EventManager
+from griptape_nodes.retained_mode.runtime.binding import bound_workflow
+
+from nuke_host_api.protocol import MULTI_WORKFLOW_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
+
+# Whether a listener can ask for an event's envelope, which names its workflow. False on engines
+# before that; they are still supported, at protocol version 1.
+_NAMES_EVENT_WORKFLOWS = "with_envelope" in inspect.signature(EventManager.add_listener_to_execution_event).parameters
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
@@ -223,3 +232,20 @@ async def any_workflow_running() -> bool:
             if await is_running():
                 return True
     return False
+
+
+def names_event_workflows() -> bool:
+    """Whether a listener can ask the engine which workflow each execution event belongs to."""
+    return _NAMES_EVENT_WORKFLOWS
+
+
+def offered_protocol_versions() -> tuple[int, ...]:
+    """The versions this engine can serve: several loaded workflows need to know which one each event is from."""
+    if names_event_workflows():
+        return SUPPORTED_PROTOCOL_VERSIONS
+    return tuple(version for version in SUPPORTED_PROTOCOL_VERSIONS if version < MULTI_WORKFLOW_PROTOCOL_VERSION)
+
+
+def bound_workflow_id() -> str | None:
+    """The open workflow bound on this call stack, which an event a worker relays does not have."""
+    return getattr(bound_workflow.get(), "workflow_id", None)
